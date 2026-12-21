@@ -28,6 +28,7 @@ Placa de demostración `pic_programmer`, imagen idéntica a la del motor de CPU 
 | `KICAD_RT_GPU=1` | Activa el trazado de rayos por GPU (si no, KiCad usa la CPU como siempre) |
 | `KICAD_RT_GPU_CLASSIC=1` | Modo clásico: 5 muestras progresivas como la CPU, en vez del modo juego |
 | `KICAD_RT_GPU_MOVE_SCALE=0.67` | (modo clásico) escala de la imagen mientras se mueve la cámara |
+| `KICAD_RT_GPU_JITTER=1` | Modo juego: antialiasing por acumulación (desplazamiento subpíxel; puede notarse vibración al refinar) |
 | `KICAD_RT_GPU_DUMP=<carpeta>` | Pruebas: `kicad-cli pcb render` vuelca la escena GPU + la imagen de CPU |
 | `WXTRACE=KI_TRACE_RT_GPU` | Trazas del motor (tiempos, tamaño de escena, errores) |
 

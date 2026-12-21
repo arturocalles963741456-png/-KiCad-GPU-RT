@@ -3743,10 +3743,19 @@ index ffc97a81..7771e0af 100644
      virtual void deletePbo() = 0;
      void createItemsFromContainer( const BVH_CONTAINER_2D* aContainer2d, PCB_LAYER_ID aLayer_id,
 diff --git a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
-index 11b6a8a9..cba836b3 100644
+index 11b6a8a9..97ef2dbd 100644
 --- a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
 +++ b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
-@@ -38,6 +38,7 @@
+@@ -29,6 +29,8 @@
+ #include <atomic>
+ #include <chrono>
+ #include <thread>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include <wx/log.h>
+ 
+@@ -38,6 +40,7 @@
  
  #include <core/profile.h>        // To use GetRunningMicroSecs or another profiling utility
  #include <eda_3d_canvas.h>
@@ -3754,7 +3763,7 @@ index 11b6a8a9..cba836b3 100644
  
  
  RENDER_3D_RAYTRACE_GL::RENDER_3D_RAYTRACE_GL( EDA_3D_CANVAS* aCanvas, BOARD_ADAPTER& aAdapter,
-@@ -55,6 +56,174 @@ RENDER_3D_RAYTRACE_GL::RENDER_3D_RAYTRACE_GL( EDA_3D_CANVAS* aCanvas, BOARD_ADAP
+@@ -55,6 +58,181 @@ RENDER_3D_RAYTRACE_GL::RENDER_3D_RAYTRACE_GL( EDA_3D_CANVAS* aCanvas, BOARD_ADAP
  RENDER_3D_RAYTRACE_GL::~RENDER_3D_RAYTRACE_GL()
  {
      deletePbo();
@@ -3846,11 +3855,18 @@ index 11b6a8a9..cba836b3 100644
 +
 +            m_gpuFrameIndex++;
 +            probe.seed = m_gpuFrameIndex;
-+            // sub-pixel jitter only with a still camera (antialiasing by accumulation); while
-+            // moving it would make the edges shimmer.  0.25 = centre (the shader subtracts it)
-+            probe.jitter = aIsMoving ? SFVEC2F( 0.25f )
-+                                     : SFVEC2F( halton( m_gpuFrameIndex % 1024 + 1, 2 ),
-+                                                halton( m_gpuFrameIndex % 1024 + 1, 3 ) );
++            // No camera jitter: a sub-pixel shift per frame made the image visibly "vibrate"
++            // while refining.  Set KICAD_RT_GPU_JITTER=1 to get antialiasing by accumulation.
++            static const bool useJitter = []
++            {
++                const char* env = std::getenv( "KICAD_RT_GPU_JITTER" );
++                return env && *env && std::strcmp( env, "0" ) != 0;
++            }();
++
++            probe.jitter = ( aIsMoving || !useJitter )
++                                   ? SFVEC2F( 0.25f )   // 0.25 = centre (the shader subtracts it)
++                                   : SFVEC2F( halton( m_gpuFrameIndex % 1024 + 1, 2 ),
++                                              halton( m_gpuFrameIndex % 1024 + 1, 3 ) );
 +
 +            if( !m_gpu.RenderSample( probe, 0 ) )
 +            {
@@ -3929,7 +3945,7 @@ index 11b6a8a9..cba836b3 100644
  }
  
  
-@@ -102,7 +271,12 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+@@ -102,7 +280,12 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
          initializeBlockPositions();
      }
  
@@ -3943,7 +3959,7 @@ index 11b6a8a9..cba836b3 100644
  
      // Reload board if it was requested
      if( m_reloadRequested )
-@@ -113,6 +287,7 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+@@ -113,6 +296,7 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
          //aIsMoving = true;
          requestRedraw = true;
          Reload( aStatusReporter, aWarningReporter, false );
@@ -3951,7 +3967,7 @@ index 11b6a8a9..cba836b3 100644
      }
  
  
-@@ -145,6 +320,17 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+@@ -145,6 +329,17 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
  
      const bool was_camera_changed = m_camera.ParametersChanged();
  

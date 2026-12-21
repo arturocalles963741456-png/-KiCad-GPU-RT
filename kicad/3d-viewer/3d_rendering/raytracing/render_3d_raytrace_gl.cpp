@@ -29,6 +29,8 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <cstdlib>
+#include <cstring>
 
 #include <wx/log.h>
 
@@ -144,11 +146,18 @@ bool RENDER_3D_RAYTRACE_GL::redrawGpu( bool aIsMoving, bool aInvalidate, bool aC
 
             m_gpuFrameIndex++;
             probe.seed = m_gpuFrameIndex;
-            // sub-pixel jitter only with a still camera (antialiasing by accumulation); while
-            // moving it would make the edges shimmer.  0.25 = centre (the shader subtracts it)
-            probe.jitter = aIsMoving ? SFVEC2F( 0.25f )
-                                     : SFVEC2F( halton( m_gpuFrameIndex % 1024 + 1, 2 ),
-                                                halton( m_gpuFrameIndex % 1024 + 1, 3 ) );
+            // No camera jitter: a sub-pixel shift per frame made the image visibly "vibrate"
+            // while refining.  Set KICAD_RT_GPU_JITTER=1 to get antialiasing by accumulation.
+            static const bool useJitter = []
+            {
+                const char* env = std::getenv( "KICAD_RT_GPU_JITTER" );
+                return env && *env && std::strcmp( env, "0" ) != 0;
+            }();
+
+            probe.jitter = ( aIsMoving || !useJitter )
+                                   ? SFVEC2F( 0.25f )   // 0.25 = centre (the shader subtracts it)
+                                   : SFVEC2F( halton( m_gpuFrameIndex % 1024 + 1, 2 ),
+                                              halton( m_gpuFrameIndex % 1024 + 1, 3 ) );
 
             if( !m_gpu.RenderSample( probe, 0 ) )
             {

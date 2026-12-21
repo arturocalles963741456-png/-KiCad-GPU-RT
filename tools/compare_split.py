@@ -22,6 +22,7 @@ ap.add_argument( '--levels', type=int, default=4 )
 ap.add_argument( '--lsz', default='8x4' )
 ap.add_argument( '--set', action='append', default=[] )
 ap.add_argument( '--shader-dir', default=None )
+ap.add_argument( '--stats', action='store_true' )
 ap.add_argument( '--game', type=int, default=0, help='modo juego: nº de fotogramas acumulados' )
 args = ap.parse_args()
 SH = pathlib.Path( args.shader_dir ) if args.shader_dir else \
@@ -82,7 +83,7 @@ common = {
     'uPreview': 0, 'uHitOffset': fr['hitOffset'], 'uRefrOffset': fr['refrOffset'],
     'uBevelThickness': fr['bevelThickness'], 'uBevelExtentFactor': fr['bevelExtentFactor'],
     'uSlots': S, 'uRayCap': 1 if args.game else fr.get( 'rayCap', 0 ),
-    'uStochastic': 1 if args.game else 0, 'uTemporal': fr.get( 'temporal', 1 ) if args.game else 0,
+    'uStochastic': 0,   # KiCad ya no usa sombras estocásticas 'uTemporal': fr.get( 'temporal', 1 ) if args.game else 0,
     'uMaxHistory': 64, 'uMoveHistory': 4, 'uMoving': 0,
     'uPrevCamNC': tuple( fr['camNC'] ), 'uPrevCamHalfRight': tuple( fr['camHalfRight'] ),
     'uPrevCamHalfUp': tuple( fr['camHalfUp'] ), 'uPrevCamPos': tuple( fr['camPos'] ),
@@ -154,6 +155,11 @@ else:
 print( f'GPU {W}x{H} ({nsamp} muestras, {args.levels} niveles, {S} huecos): '
        f'mediana {np.median( times ) * 1000:.0f} ms' )
 
+if args.stats:
+    st = np.frombuffer( texN.read(), np.float32 ).reshape( H, W, 4 )
+    for i, nm in ( ( 0, 'nodos BVH (rayo primario)' ), ( 1, 'objetos probados (rayo primario)' ) ):
+        v = st[:, :, i]
+        print( f'{nm}: media {v.mean():.0f} p50 {np.median( v ):.0f} p90 {np.percentile( v, 90 ):.0f} p99 {np.percentile( v, 99 ):.0f} máx {v.max():.0f}' )
 gpu = np.frombuffer( outI.read(), np.uint8 ).reshape( H, W, 4 )[:, :, :3].astype( np.int16 )
 cw, ch, cx, cy = fr['cpu_w'], fr['cpu_h'], fr['cpu_x'], fr['cpu_y']
 cpu = np.frombuffer( ( D / 'cpu.rgba' ).read_bytes(), np.uint8 ).reshape( ch, cw, 4 )[:, :, :3].astype( np.int16 )

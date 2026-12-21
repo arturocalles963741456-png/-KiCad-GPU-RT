@@ -1,6 +1,7 @@
 import numpy as np, collections, sys
-D = np.fromfile('dumps/dump2/data.bin', dtype=np.uint32)
-P = np.fromfile('dumps/dump2/prims.bin', dtype=np.uint32)
+DD = sys.argv[1] if len(sys.argv) > 1 else 'dumps/dump2'
+D = np.fromfile(DD + '/data.bin', dtype=np.uint32)
+P = np.fromfile(DD + '/prims.bin', dtype=np.uint32)
 F = D.view(np.float32)
 T3 = ['TRI','LAYER','CYL','CONE','RSEG','PLANE','DUMMY']
 S2 = ['CIRCLE','CSG','POLYGON','DUMMY','POLY4','RING','RSEG','TRI']
