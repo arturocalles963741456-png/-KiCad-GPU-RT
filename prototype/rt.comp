@@ -1,0 +1,210 @@
+#version 430
+// Prototype of a GPU port of KiCad's raytracer core (BVH traversal + Blinn-Phong +
+// hard shadows + iterative reflections).  Mirrors:
+//   BVH_PBRT::Intersect / IntersectP        (bvh_pbrt.cpp)
+//   BLINN_PHONG_MATERIAL::Shade             (material.cpp)
+//   RENDER_3D_RAYTRACE_BASE::shadeHit       (render_3d_raytrace_base.cpp)
+// GLSL has no recursion, so shadeHit's recursive reflection is turned into a loop.
+
+layout( local_size_x = 8, local_size_y = 8 ) in;
+
+layout( rgba8, binding = 0 ) uniform writeonly image2D outImage;
+
+// BVH node = 2 x vec4:  [min.xyz, int offset]  [max.xyz, uint (nPrim | axis<<16)]
+// (same information as KiCad's 32-byte LinearBVHNode, only repacked)
+layout( std430, binding = 1 ) readonly buffer Nodes { vec4 nodes[]; };
+// Triangle = 3 x vec4:  [v0.xyz, materialId]  [edge1.xyz, -]  [edge2.xyz, -]
+layout( std430, binding = 2 ) readonly buffer Tris { vec4 tris[]; };
+// Material = 3 x vec4: [ambient.rgb, shininess] [specular.rgb, reflection] [diffuse.rgb, -]
+layout( std430, binding = 3 ) readonly buffer Mats { vec4 mats[]; };
+// Debug: first-hit distance per pixel, used to validate traversal against brute force
+layout( std430, binding = 4 ) writeonly buffer DebugT { float debugT[]; };
+
+uniform ivec2 uSize;
+uniform vec3  uCamPos;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform vec3  uCamFwd;
+uniform float uTanHalfFov;
+uniform vec3  uBgTop;
+uniform vec3  uBgBot;
+uniform int   uNumLights;
+uniform vec3  uLightDir[4];   // direction TO the light
+uniform vec3  uLightCol[4];
+uniform int   uShadows;       // 0/1
+uniform int   uReflections;   // max bounces
+
+const float EPS = 1e-6;
+const float INF = 1e30;
+const float SPECULAR_FACTOR = 1.0;
+
+struct Hit { float t; vec3 n; int mat; };
+
+// ---- ray / triangle (Moller-Trumbore, same family as TRIANGLE_3D::Intersect) ----
+bool hitTri( int i, vec3 o, vec3 d, inout float tMax, out vec3 nrm, out int mat )
+{
+    vec4 a = tris[3 * i], b = tris[3 * i + 1], c = tris[3 * i + 2];
+    vec3 p = cross( d, c.xyz );
+    float det = dot( b.xyz, p );
+    if( abs( det ) < 1e-12 ) return false;
+    float inv = 1.0 / det;
+    vec3 s = o - a.xyz;
+    float u = dot( s, p ) * inv;
+    if( u < 0.0 || u > 1.0 ) return false;
+    vec3 q = cross( s, b.xyz );
+    float v = dot( d, q ) * inv;
+    if( v < 0.0 || u + v > 1.0 ) return false;
+    float t = dot( c.xyz, q ) * inv;
+    if( t <= 1e-4 || t >= tMax ) return false;
+    tMax = t;
+    nrm = normalize( cross( b.xyz, c.xyz ) );
+    if( dot( nrm, d ) > 0.0 ) nrm = -nrm;   // two-sided
+    mat = int( floatBitsToInt( a.w ) );
+    return true;
+}
+
+bool hitBox( vec3 bmin, vec3 bmax, vec3 o, vec3 invD, float tMax )
+{
+    vec3 t0 = ( bmin - o ) * invD;
+    vec3 t1 = ( bmax - o ) * invD;
+    vec3 tn = min( t0, t1 ), tf = max( t0, t1 );
+    float tNear = max( max( tn.x, tn.y ), max( tn.z, 0.0 ) );
+    float tFar  = min( min( tf.x, tf.y ), min( tf.z, tMax ) );
+    return tNear <= tFar * 1.0000004;
+}
+
+// Closest hit (anyHit = false) or occlusion test (anyHit = true).
+bool traverse( vec3 o, vec3 d, float tMax, bool anyHit, out Hit h )
+{
+    vec3 invD = 1.0 / d;
+    // IEEE inf for zero components is fine here
+    bvec3 neg = lessThan( invD, vec3( 0.0 ) );
+    h.t = tMax; h.n = vec3( 0 ); h.mat = -1;
+    bool found = false;
+
+    int stack[64];
+    int sp = 0;
+    int cur = 0;
+
+    for( ;; )
+    {
+        vec4 n0 = nodes[2 * cur];
+        vec4 n1 = nodes[2 * cur + 1];
+        uint meta = floatBitsToUint( n1.w );
+        int  nPrim = int( meta & 0xffffu );
+        int  axis  = int( ( meta >> 16 ) & 0xffu );
+        int  off   = floatBitsToInt( n0.w );
+
+        if( hitBox( n0.xyz, n1.xyz, o, invD, h.t ) )
+        {
+            if( nPrim > 0 )
+            {
+                for( int i = 0; i < nPrim; ++i )
+                {
+                    vec3 nn; int mm;
+                    if( hitTri( off + i, o, d, h.t, nn, mm ) )
+                    {
+                        h.n = nn; h.mat = mm; found = true;
+                        if( anyHit ) return true;
+                    }
+                }
+                if( sp == 0 ) break;
+                cur = stack[--sp];
+            }
+            else
+            {
+                // visit near child first, like pbrt's dirIsNeg ordering
+                if( neg[axis] ) { stack[sp++] = cur + 1; cur = off; }
+                else            { stack[sp++] = off;     cur = cur + 1; }
+            }
+        }
+        else
+        {
+            if( sp == 0 ) break;
+            cur = stack[--sp];
+        }
+    }
+    return found;
+}
+
+vec3 shadeLocal( vec3 rayDir, vec3 P, Hit h )
+{
+    vec4 m0 = mats[3 * h.mat], m1 = mats[3 * h.mat + 1], m2 = mats[3 * h.mat + 2];
+    vec3 ambient = m0.rgb, spec = m1.rgb, diff = m2.rgb;
+    float shin = m0.a;
+
+    vec3 col = ambient;   // emissive (0) + ambient, as in shadeHit
+    vec3 hp = P + h.n * 1e-3;
+
+    for( int l = 0; l < uNumLights; ++l )
+    {
+        float NdotL = dot( h.n, uLightDir[l] );
+        if( NdotL < 1e-6 ) continue;
+
+        float shadow = 1.0;
+        if( uShadows != 0 )
+        {
+            Hit sh;
+            if( traverse( hp, uLightDir[l], 1e9, true, sh ) ) shadow = 0.0;
+        }
+
+        vec3 add = ambient;
+        if( shadow > 1e-6 )
+        {
+            vec3 H = normalize( uLightDir[l] - rayDir );
+            float NdotH = max( dot( H, h.n ), 0.0 );
+            add += shadow * ( NdotL * uLightCol[l] * diff
+                            + SPECULAR_FACTOR * uLightCol[l] * pow( NdotH, shin ) * spec );
+        }
+        col += add;
+    }
+    return min( col, vec3( 1.0 ) );
+}
+
+void main()
+{
+    ivec2 px = ivec2( gl_GlobalInvocationID.xy );
+    if( px.x >= uSize.x || px.y >= uSize.y ) return;
+
+    vec2 ndc = ( vec2( px ) + 0.5 ) / vec2( uSize ) * 2.0 - 1.0;
+    float aspect = float( uSize.x ) / float( uSize.y );
+    vec3 dir = normalize( uCamFwd + uCamRight * ( ndc.x * uTanHalfFov * aspect )
+                                  + uCamUp    * ( ndc.y * uTanHalfFov ) );
+    vec3 org = uCamPos;
+
+    vec3 bg = mix( uBgBot, uBgTop, float( px.y ) / float( uSize.y ) );
+    vec3 result = vec3( 0 );
+    vec3 weight = vec3( 1 );
+    float firstT = -1.0;
+    bool missedAll = true;
+
+    for( int bounce = 0; bounce <= uReflections; ++bounce )
+    {
+        Hit h;
+        if( !traverse( org, dir, INF, false, h ) )
+        {
+            result += weight * bg;
+            break;
+        }
+        if( bounce == 0 ) firstT = h.t;
+        missedAll = false;
+
+        vec3 P = org + dir * h.t;
+        result += weight * shadeLocal( dir, P, h );
+
+        vec4 m1 = mats[3 * h.mat + 1];
+        vec4 m2 = mats[3 * h.mat + 2];
+        float refl = m1.w;
+        if( refl <= 0.0 || bounce == uReflections ) break;
+
+        // weight update = (diffuse + specular) * reflection * 1/(1+0.75 t^2) falloff
+        // (the falloff in KiCad uses the *reflected* hit distance; approximated with the
+        //  current segment length here, see notes in the report)
+        weight *= ( m2.rgb + m1.rgb ) * refl;
+        org = P + h.n * 1e-3;
+        dir = reflect( dir, h.n );
+    }
+
+    imageStore( outImage, px, vec4( pow( clamp( result, 0.0, 1.0 ), vec3( 1.0 / 2.2 ) ), 1.0 ) );
+    debugT[px.y * uSize.x + px.x] = firstT;
+}

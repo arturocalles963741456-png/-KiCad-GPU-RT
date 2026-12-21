@@ -1,0 +1,4231 @@
+diff --git a/3d-viewer/3d_rendering/raytracing/PerlinNoise.h b/3d-viewer/3d_rendering/raytracing/PerlinNoise.h
+index ce2041b0..e8c1e1d6 100644
+--- a/3d-viewer/3d_rendering/raytracing/PerlinNoise.h
++++ b/3d-viewer/3d_rendering/raytracing/PerlinNoise.h
+@@ -54,6 +54,7 @@
+ 
+ class PerlinNoise
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     /**
+      * Initialize with the reference values for the permutation vector.
+diff --git a/3d-viewer/3d_rendering/raytracing/accelerators/bvh_pbrt.h b/3d-viewer/3d_rendering/raytracing/accelerators/bvh_pbrt.h
+index fc58e1f4..0730aa35 100644
+--- a/3d-viewer/3d_rendering/raytracing/accelerators/bvh_pbrt.h
++++ b/3d-viewer/3d_rendering/raytracing/accelerators/bvh_pbrt.h
+@@ -109,6 +109,7 @@ enum class SPLITMETHOD
+ 
+ class BVH_PBRT : public ACCELERATOR_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     BVH_PBRT( const CONTAINER_3D_BASE& aObjectContainer, int aMaxPrimsInNode = 4,
+               SPLITMETHOD aSplitMethod = SPLITMETHOD::SAH );
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.cpp b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.cpp
+new file mode 100644
+index 00000000..0efc2d13
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.cpp
+@@ -0,0 +1,123 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend — filling RT_GPU_FRAME from the CPU raytracer state.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "rt_gpu_frame.h"
++#include "rt_gpu_scene.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#include <advanced_config.h>
++
++#include "../render_3d_raytrace_base.h"
++
++extern float g_BevelThickness3DU;
++
++
++static float srgbToLinear( float aC )
++{
++    return aC <= 0.04045f ? aC / 12.92f : std::pow( ( aC + 0.055f ) / 1.055f, 2.4f );
++}
++
++
++void RENDER_3D_RAYTRACE_BASE::fillGpuFrame( RT_GPU_FRAME& f, bool aIsMoving )
++{
++    const auto&           cfg = m_boardAdapter.m_Cfg->m_Render;
++    const CAMERA_FRUSTUM& fr = m_camera.GetFrustum();
++
++    f.width = m_windowSize.x;
++    f.height = m_windowSize.y;
++    f.ortho = m_camera.GetProjection() == PROJECTION_TYPE::ORTHO;
++    f.disp = f.ortho ? SFVEC2F( 0.0f ) : SFVEC2F( 0.075f );   // DISP_FACTOR
++    f.camNC = fr.nc;
++    f.camHalfRight = m_camera.GetRight() * ( fr.nw * 0.5f );
++    f.camHalfUp = m_camera.GetUp() * ( fr.nh * 0.5f );
++    f.camPos = m_camera.GetPos();
++    f.camDir = m_camera.GetDir();
++
++    auto bg = [&]( const SFVEC4F& aC )
++    {
++        // ConvertSRGBAToLinear( premultiplyAlpha( c ) ), as RENDER_3D_RAYTRACE_BASE::render()
++        return SFVEC3F( srgbToLinear( aC.r * aC.a ), srgbToLinear( aC.g * aC.a ),
++                        srgbToLinear( aC.b * aC.a ) );
++    };
++
++    f.bgTop = bg( m_boardAdapter.m_BgColorTop );
++    f.bgBottom = bg( m_boardAdapter.m_BgColorBot );
++
++    RT_GPU_SCENE::ConvertLights( m_lights, f.lights );
++
++    // While the camera moves ("interactive" frames) everything stays on, like a game: shadows,
++    // reflections and refractions with one ray each, rendered at a reduced size and scaled up
++    // smoothly (KICAD_RT_GPU_MOVE_SCALE, default 0.67 = the logical size of a 150 % desktop).
++    // When the camera stops, the full-quality frame refines progressively.
++    float moveScale = 0.67f;
++
++    if( const char* env = std::getenv( "KICAD_RT_GPU_MOVE_SCALE" ) )
++        moveScale = std::clamp( (float) std::atof( env ), 0.25f, 1.0f );
++
++    // Game mode (default): every redraw renders ONE frame at full resolution with all the
++    // effects (one ray each, one randomly chosen shadowed light per pixel) and the shader
++    // accumulates it with the previous frames reprojected to the new camera (like a game's
++    // TAA). KICAD_RT_GPU_CLASSIC=1 restores the 5-sample progressive mode.
++    const char* classic = std::getenv( "KICAD_RT_GPU_CLASSIC" );
++    f.game = !( classic && *classic && std::strcmp( classic, "0" ) != 0 );
++    f.moving = aIsMoving;
++
++    if( f.game )
++        aIsMoving = false;   // same quality and size while moving: the history does the rest
++
++    f.preview = false;
++    f.interactive = aIsMoving;
++    f.previewScale = 1;
++    f.rayCap = ( aIsMoving || f.game ) ? 1 : 0;
++
++    if( aIsMoving )
++    {
++        f.width = std::max( 1, (int) std::lround( m_windowSize.x * moveScale ) );
++        f.height = std::max( 1, (int) std::lround( m_windowSize.y * moveScale ) );
++    }
++
++    f.shadows = cfg.raytrace_shadows;
++    f.shadowSamples = aIsMoving ? 1 : cfg.raytrace_nrsamples_shadows;
++
++    if( f.game )
++    {
++        // moving: one random shadowed light per pixel (fast); still: one jittered ray per light
++        // and frame, so the accumulation converges to clean soft shadows quickly
++        f.stochasticShadows = false;   // exactas siempre: sin grano al mover (≈ +25 % de coste)
++        f.shadowSamples = 1;
++    }
++    f.spreadShadows = cfg.raytrace_spread_shadows;
++    f.reflections = cfg.raytrace_reflections;
++    f.refractions = cfg.raytrace_refractions;
++    f.spreadReflections = cfg.raytrace_spread_reflections;
++    f.spreadRefractions = cfg.raytrace_spread_refractions;
++    f.antiAliasing = cfg.raytrace_anti_aliasing;
++    f.srgb = true;   // USE_SRGB_SPACE (post-processing not ported yet)
++
++    const float nonCopper = m_boardAdapter.GetNonCopperLayerThickness();
++    f.hitOffset = nonCopper * 0.6f;
++    f.refrOffset = nonCopper * 0.25f;
++    f.bevelThickness = g_BevelThickness3DU;
++    f.bevelExtentFactor = ADVANCED_CFG::GetCfg().m_3DRT_BevelExtentFactor;
++    f.seed++;
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.h b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.h
+new file mode 100644
+index 00000000..ac52f7de
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_frame.h
+@@ -0,0 +1,73 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend — per-frame parameters (no OpenGL dependency).
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef RT_GPU_FRAME_H
++#define RT_GPU_FRAME_H
++
++#include <cstdint>
++#include <vector>
++
++#include <plugins/3dapi/xv3d_types.h>
++
++struct RT_GPU_LIGHT
++{
++    int     type = 0;       ///< 0 = directional, 1 = point
++    SFVEC3F vec;            ///< direction to the light (directional) or position (point)
++    SFVEC3F color;
++    bool    castShadows = true;
++};
++
++/// Everything the shader needs for one frame (camera, lights and the raytracing settings).
++struct RT_GPU_FRAME
++{
++    int     width = 0;
++    int     height = 0;
++    SFVEC2F disp = SFVEC2F( 0.0f );   ///< sample displacement (DISP_FACTOR, 0 in ortho)
++    SFVEC3F camNC, camHalfRight, camHalfUp, camPos, camDir;
++    bool    ortho = false;
++    SFVEC3F bgTop, bgBottom;
++
++    std::vector<RT_GPU_LIGHT> lights;
++
++    bool  shadows = true;
++    int   shadowSamples = 1;
++    float spreadShadows = 0.0f;
++    bool  reflections = true;
++    bool  refractions = true;
++    float spreadReflections = 0.0f;
++    float spreadRefractions = 0.0f;
++    bool  antiAliasing = false;
++    bool  preview = false;         ///< legacy cheap preview (primary hit only)
++    bool  interactive = false;     ///< camera moving: 1 sample, 1 ray per effect, reduced size
++    int   rayCap = 0;              ///< >0: max reflection/refraction rays per hit
++    bool  game = false;            ///< game mode: 1 frame per redraw + temporal accumulation
++    bool  moving = false;          ///< camera moving (game mode: short history)
++    bool  stochasticShadows = false; ///< one random shadowed light per pixel (game mode, moving)
++    SFVEC2F jitter = SFVEC2F( 0.0f ); ///< game mode: sub-pixel offset of this frame
++    int   previewScale = 1;        ///< >1: render every Nth pixel and fill the block (moving)
++    bool  srgb = true;
++
++    float hitOffset = 0.0f;        ///< GetNonCopperLayerThickness() * 0.6
++    float refrOffset = 0.0f;       ///< GetNonCopperLayerThickness() * 0.25
++    float bevelThickness = 0.0f;   ///< g_BevelThickness3DU
++    float bevelExtentFactor = 0.0f;
++    uint32_t seed = 0;
++};
++
++#endif // RT_GPU_FRAME_H
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.cpp b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.cpp
+new file mode 100644
+index 00000000..6d88545a
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.cpp
+@@ -0,0 +1,533 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend (compute shaders) — OpenGL 4.3 dispatcher.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "rt_gpu_renderer.h"   // includes kiglad.h first
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include <wx/log.h>
++
++#include "rt_gpu_scene.h"
++#include "rt_gpu_shader.h"     // generated by gpu/shaders/embed_shader.cmake
++
++static const wxChar* traceRtGpu = wxT( "KI_TRACE_RT_GPU" );
++
++static const char* const KERNEL_NAMES[] = { "GEN", "TRACE", "LOCAL", "SPAWN", "FINAL" };
++
++static constexpr int LSZ_X = 8;   // must match local_size in common.glsl
++static constexpr int LSZ_Y = 4;
++
++
++RT_GPU_RENDERER::~RT_GPU_RENDERER()
++{
++    // GL objects must be released with the context current; owners call Release() themselves.
++}
++
++
++bool RT_GPU_RENDERER::IsSupported()
++{
++    return GLAD_GL_VERSION_4_3 != 0;
++}
++
++
++bool RT_GPU_RENDERER::IsEnabled()
++{
++    const char* env = std::getenv( "KICAD_RT_GPU" );
++
++    if( !env || !*env || std::strcmp( env, "0" ) == 0 )
++        return false;
++
++    return IsSupported();
++}
++
++
++int RT_GPU_RENDERER::SampleCount( const RT_GPU_FRAME& aFrame )
++{
++    return ( aFrame.antiAliasing && !aFrame.preview && !aFrame.interactive && !aFrame.game ) ? 5 : 1;
++}
++
++
++bool RT_GPU_RENDERER::compileKernel( int aKernel )
++{
++    char prefix[64];
++    snprintf( prefix, sizeof( prefix ), "#version 430\n#define KERNEL_%s\n", KERNEL_NAMES[aKernel] );
++
++    std::vector<const char*> src;
++    src.push_back( prefix );
++
++    for( int i = 0; i < RT_GPU_SHADER_SOURCE_COUNT; ++i )
++        src.push_back( RT_GPU_SHADER_SOURCE[i] );
++
++    GLuint sh = glCreateShader( GL_COMPUTE_SHADER );
++    glShaderSource( sh, (GLsizei) src.size(), src.data(), nullptr );
++    glCompileShader( sh );
++
++    GLint ok = 0;
++    glGetShaderiv( sh, GL_COMPILE_STATUS, &ok );
++
++    if( !ok )
++    {
++        GLint len = 0;
++        glGetShaderiv( sh, GL_INFO_LOG_LENGTH, &len );
++        std::string log( std::max( len, 1 ), '\0' );
++        glGetShaderInfoLog( sh, len, nullptr, log.data() );
++        m_error = std::string( "kernel " ) + KERNEL_NAMES[aKernel] + " compile failed: " + log;
++        glDeleteShader( sh );
++        return false;
++    }
++
++    GLuint prog = glCreateProgram();
++    glAttachShader( prog, sh );
++    glLinkProgram( prog );
++    glDeleteShader( sh );
++    glGetProgramiv( prog, GL_LINK_STATUS, &ok );
++
++    if( !ok )
++    {
++        GLint len = 0;
++        glGetProgramiv( prog, GL_INFO_LOG_LENGTH, &len );
++        std::string log( std::max( len, 1 ), '\0' );
++        glGetProgramInfoLog( prog, len, nullptr, log.data() );
++        m_error = std::string( "kernel " ) + KERNEL_NAMES[aKernel] + " link failed: " + log;
++        glDeleteProgram( prog );
++        return false;
++    }
++
++    m_programs[aKernel] = prog;
++    return true;
++}
++
++
++bool RT_GPU_RENDERER::Init()
++{
++    if( m_programs[0] )
++        return true;
++
++    if( m_initFailed )
++        return false;
++
++    if( !IsSupported() )
++    {
++        m_error = "OpenGL 4.3 not available";
++        m_initFailed = true;
++        return false;
++    }
++
++    auto t0 = std::chrono::steady_clock::now();
++
++    for( int k = 0; k < K_COUNT; ++k )
++    {
++        if( !compileKernel( k ) )
++        {
++            wxLogTrace( traceRtGpu, wxT( "%s" ), wxString::FromUTF8( m_error ) );
++            Release();
++            m_initFailed = true;
++            return false;
++        }
++    }
++
++    glGenBuffers( 3, m_ssbo );
++
++    const double ms = std::chrono::duration<double, std::milli>(
++                              std::chrono::steady_clock::now() - t0 ).count();
++    wxLogTrace( traceRtGpu, wxT( "GPU raytracer ready (%s), kernels built in %.0f ms" ),
++                wxString::FromUTF8( (const char*) glGetString( GL_RENDERER ) ), ms );
++    return true;
++}
++
++
++void RT_GPU_RENDERER::Upload( const RT_GPU_SCENE& aScene )
++{
++    if( !m_programs[0] )
++        return;
++
++    auto upload = [&]( GLuint aBuf, GLuint aBinding, const std::vector<uint32_t>& aData )
++    {
++        // Never upload an empty buffer: std430 arrays need at least one element.
++        static const uint32_t zero[8] = {};
++        const void* ptr = aData.empty() ? zero : aData.data();
++        size_t      bytes = aData.empty() ? sizeof( zero ) : aData.size() * sizeof( uint32_t );
++        glBindBuffer( GL_SHADER_STORAGE_BUFFER, aBuf );
++        glBufferData( GL_SHADER_STORAGE_BUFFER, bytes, ptr, GL_STATIC_DRAW );
++        glBindBufferBase( GL_SHADER_STORAGE_BUFFER, aBinding, aBuf );
++    };
++
++    upload( m_ssbo[0], 1, aScene.Nodes() );
++    upload( m_ssbo[1], 2, aScene.Prims() );
++    upload( m_ssbo[2], 3, aScene.Data() );
++    glBindBuffer( GL_SHADER_STORAGE_BUFFER, 0 );
++
++    m_nodeCount = aScene.NodeCount();
++    m_historyValid = false;
++    m_perlinOffset = aScene.PerlinOffset();
++    m_maxRecursion = std::clamp( aScene.MaxRecursion(), 0, 7 );
++
++    wxLogTrace( traceRtGpu, wxT( "GPU scene: %d nodes, %zu prims, %zu objects, %.1f MB, "
++                                 "%zu unsupported, max recursion %d" ),
++                m_nodeCount, aScene.Prims().size(), aScene.ObjectCount(),
++                ( aScene.Nodes().size() + aScene.Prims().size() + aScene.Data().size() ) * 4.0
++                        / ( 1024.0 * 1024.0 ),
++                aScene.UnsupportedCount(), m_maxRecursion );
++}
++
++
++void RT_GPU_RENDERER::ensureStateBuffers()
++{
++    if( m_hits )
++        return;
++
++    const GLsizeiptr npx = (GLsizeiptr) TILE * TILE;
++    glGenBuffers( 2, m_rays );
++    glGenBuffers( 2, m_counts );
++    glGenBuffers( 1, &m_hits );
++
++    for( int i = 0; i < 2; ++i )
++    {
++        glBindBuffer( GL_SHADER_STORAGE_BUFFER, m_rays[i] );
++        glBufferData( GL_SHADER_STORAGE_BUFFER, npx * SLOTS * 64, nullptr, GL_DYNAMIC_COPY );
++        glBindBuffer( GL_SHADER_STORAGE_BUFFER, m_counts[i] );
++        glBufferData( GL_SHADER_STORAGE_BUFFER, npx * 4, nullptr, GL_DYNAMIC_COPY );
++    }
++
++    glBindBuffer( GL_SHADER_STORAGE_BUFFER, m_hits );
++    glBufferData( GL_SHADER_STORAGE_BUFFER, npx * SLOTS * 48, nullptr, GL_DYNAMIC_COPY );
++    glBindBuffer( GL_SHADER_STORAGE_BUFFER, 0 );
++}
++
++
++void RT_GPU_RENDERER::ensureTargets( int aW, int aH )
++{
++    if( m_texColor && m_texW == aW && m_texH == aH )
++        return;
++
++    if( m_texColor )
++    {
++        GLuint t[8] = { m_texAccum, m_texColor, m_texNormal, m_texPos, m_texHistColor[0],
++                        m_texHistColor[1], m_texHistPos[0], m_texHistPos[1] };
++        glDeleteTextures( 8, t );
++    }
++
++    GLuint h[4];
++    glGenTextures( 4, h );
++    m_texHistColor[0] = h[0];
++    m_texHistColor[1] = h[1];
++    m_texHistPos[0] = h[2];
++    m_texHistPos[1] = h[3];
++    m_historyValid = false;
++
++    GLuint t[4];
++    glGenTextures( 4, t );
++    m_texAccum = t[0];
++    m_texColor = t[1];
++    m_texNormal = t[2];
++    m_texPos = t[3];
++
++    auto make = [&]( GLuint aTex, GLenum aFormat )
++    {
++        glBindTexture( GL_TEXTURE_2D, aTex );
++        glTexStorage2D( GL_TEXTURE_2D, 1, aFormat, aW, aH );
++        glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
++        glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
++    };
++
++    make( m_texAccum, GL_RGBA32F );
++    make( m_texColor, GL_RGBA8 );
++    make( m_texNormal, GL_RGBA32F );
++    make( m_texPos, GL_RGBA32F );
++
++    for( int i = 0; i < 2; ++i )
++    {
++        make( m_texHistColor[i], GL_RGBA32F );
++        make( m_texHistPos[i], GL_RGBA32F );
++    }
++
++    glBindTexture( GL_TEXTURE_2D, 0 );
++
++    if( !m_fbo )
++        glGenFramebuffers( 1, &m_fbo );
++
++    glBindFramebuffer( GL_READ_FRAMEBUFFER, m_fbo );
++    glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_texColor, 0 );
++    glBindFramebuffer( GL_READ_FRAMEBUFFER, 0 );
++
++    m_texW = aW;
++    m_texH = aH;
++}
++
++
++void RT_GPU_RENDERER::setUniforms( GLuint p, const RT_GPU_FRAME& f )
++{
++    auto loc = [&]( const char* aName ) { return glGetUniformLocation( p, aName ); };
++    auto v3 = [&]( const char* n, const SFVEC3F& v ) { glUniform3f( loc( n ), v.x, v.y, v.z ); };
++
++    glUniform1i( loc( "uNumNodes" ), m_nodeCount );
++    glUniform1ui( loc( "uPerlinOff" ), m_perlinOffset );
++    glUniform2i( loc( "uSize" ), f.width, f.height );
++    glUniform2f( loc( "uDisp" ), f.disp.x, f.disp.y );
++    v3( "uCamNC", f.camNC );
++    v3( "uCamHalfRight", f.camHalfRight );
++    v3( "uCamHalfUp", f.camHalfUp );
++    v3( "uCamPos", f.camPos );
++    v3( "uCamDir", f.camDir );
++    glUniform1i( loc( "uOrtho" ), f.ortho ? 1 : 0 );
++    v3( "uBgTop", f.bgTop );
++    v3( "uBgBot", f.bgBottom );
++    glUniform1i( loc( "uSRGB" ), f.srgb ? 1 : 0 );
++    glUniform1ui( loc( "uSeed" ), f.seed );
++    glUniform1i( loc( "uPreviewScale" ), std::max( 1, f.previewScale ) );
++    glUniform1i( loc( "uRayCap" ), f.rayCap );
++    glUniform1i( loc( "uStochastic" ), f.stochasticShadows ? 1 : 0 );
++    glUniform1i( loc( "uTemporal" ), f.game ? 1 : 0 );
++    glUniform2f( loc( "uJitter" ), f.jitter.x, f.jitter.y );
++    glUniform1i( loc( "uHistoryValid" ), ( f.game && m_historyValid ) ? 1 : 0 );
++    glUniform1i( loc( "uMaxHistory" ), 64 );
++    glUniform1i( loc( "uMoveHistory" ), 10 );
++    glUniform1i( loc( "uMoving" ), f.moving ? 1 : 0 );
++
++    // Camera of the previous frame (game mode reprojection); the current one if there is none
++    const bool prev = f.game && m_historyValid;
++    v3( "uPrevCamNC", prev ? m_prevNC : f.camNC );
++    v3( "uPrevCamHalfRight", prev ? m_prevHR : f.camHalfRight );
++    v3( "uPrevCamHalfUp", prev ? m_prevHU : f.camHalfUp );
++    v3( "uPrevCamPos", prev ? m_prevPos : f.camPos );
++    v3( "uPrevCamDir", prev ? m_prevDir : f.camDir );
++    glUniform1i( loc( "uPrevOrtho" ), ( prev ? m_prevOrtho : f.ortho ) ? 1 : 0 );
++    glUniform1i( loc( "uSlots" ), SLOTS );
++    glUniform1i( loc( "uNumSamples" ), SampleCount( f ) );
++
++    glUniform1i( loc( "uShadows" ), f.shadows ? 1 : 0 );
++    glUniform1i( loc( "uShadowSamples" ), std::max( 1, f.shadowSamples ) );
++    glUniform1f( loc( "uSpreadShadows" ), f.spreadShadows );
++    glUniform1i( loc( "uReflections" ), f.reflections ? 1 : 0 );
++    glUniform1i( loc( "uRefractions" ), f.refractions ? 1 : 0 );
++    glUniform1f( loc( "uSpreadReflections" ), f.spreadReflections );
++    glUniform1f( loc( "uSpreadRefractions" ), f.spreadRefractions );
++    glUniform1i( loc( "uPreview" ), f.preview ? 1 : 0 );
++    glUniform1f( loc( "uHitOffset" ), f.hitOffset );
++    glUniform1f( loc( "uRefrOffset" ), f.refrOffset );
++    glUniform1f( loc( "uBevelThickness" ), f.bevelThickness );
++    glUniform1f( loc( "uBevelExtentFactor" ), f.bevelExtentFactor );
++
++    const int maxLights = 12;   // MAX_LIGHTS in shading.glsl
++    const int n = std::min( (int) f.lights.size(), maxLights );
++    glUniform1i( loc( "uNumLights" ), n );
++
++    for( int i = 0; i < n; ++i )
++    {
++        const RT_GPU_LIGHT& l = f.lights[i];
++        char name[48];
++        snprintf( name, sizeof( name ), "uLightType[%d]", i );
++        glUniform1i( loc( name ), l.type );
++        snprintf( name, sizeof( name ), "uLightVec[%d]", i );
++        glUniform3f( loc( name ), l.vec.x, l.vec.y, l.vec.z );
++        snprintf( name, sizeof( name ), "uLightCol[%d]", i );
++        glUniform3f( loc( name ), l.color.r, l.color.g, l.color.b );
++        snprintf( name, sizeof( name ), "uLightCast[%d]", i );
++        glUniform1i( loc( name ), l.castShadows ? 1 : 0 );
++    }
++}
++
++
++void RT_GPU_RENDERER::dispatch( int aKernel, int aX, int aY, int aW, int aH, int aSample, int aCur )
++{
++    GLuint p = m_programs[aKernel];
++    glUseProgram( p );
++    glUniform2i( glGetUniformLocation( p, "uTileOrigin" ), aX, aY );
++    glUniform2i( glGetUniformLocation( p, "uTileSize" ), aW, aH );
++    glUniform1i( glGetUniformLocation( p, "uSample" ), aSample );
++
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 4, m_rays[aCur] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 5, m_rays[1 - aCur] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 7, m_counts[aCur] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 8, m_counts[1 - aCur] );
++
++    glDispatchCompute( ( aW + LSZ_X - 1 ) / LSZ_X, ( aH + LSZ_Y - 1 ) / LSZ_Y, 1 );
++    glMemoryBarrier( GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT );
++}
++
++
++bool RT_GPU_RENDERER::RenderSample( const RT_GPU_FRAME& aFrame, int aSample )
++{
++    if( !m_programs[0] || aFrame.width <= 0 || aFrame.height <= 0 )
++        return false;
++
++    auto t0 = std::chrono::steady_clock::now();
++
++    ensureTargets( aFrame.width, aFrame.height );
++    ensureStateBuffers();
++
++    for( int k = 0; k < K_COUNT; ++k )
++    {
++        glUseProgram( m_programs[k] );
++        setUniforms( m_programs[k], aFrame );
++    }
++
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 1, m_ssbo[0] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 2, m_ssbo[1] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 3, m_ssbo[2] );
++    glBindBufferBase( GL_SHADER_STORAGE_BUFFER, 6, m_hits );
++    glBindImageTexture( 0, m_texAccum, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F );
++    glBindImageTexture( 1, m_texColor, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8 );
++    glBindImageTexture( 2, m_texNormal, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F );
++    glBindImageTexture( 3, m_texPos, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F );
++    glBindImageTexture( 4, m_texHistColor[m_histCur], 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA32F );
++    glBindImageTexture( 5, m_texHistColor[1 - m_histCur], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F );
++    glBindImageTexture( 6, m_texHistPos[m_histCur], 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA32F );
++    glBindImageTexture( 7, m_texHistPos[1 - m_histCur], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F );
++
++    // Bounce levels: the primary hit plus the deepest reflection/refraction recursion of any
++    // material (a moving preview only needs the primary hit)
++    const int levels = aFrame.preview ? 1 : 1 + m_maxRecursion;
++    const int scale = std::max( 1, aFrame.previewScale );
++    const int span = TILE * scale;
++
++    for( int y = 0; y < aFrame.height; y += span )
++    {
++        for( int x = 0; x < aFrame.width; x += span )
++        {
++            const int w = std::min( TILE, ( aFrame.width - x + scale - 1 ) / scale );
++            const int h = std::min( TILE, ( aFrame.height - y + scale - 1 ) / scale );
++            int cur = 1;
++
++            dispatch( K_GEN, x, y, w, h, aSample, cur );   // writes the "out" buffers
++            cur = 1 - cur;
++
++            for( int lev = 0; lev < levels; ++lev )
++            {
++                dispatch( K_TRACE, x, y, w, h, aSample, cur );
++                dispatch( K_LOCAL, x, y, w, h, aSample, cur );
++                dispatch( K_SPAWN, x, y, w, h, aSample, cur );
++                cur = 1 - cur;
++            }
++
++            dispatch( K_FINAL, x, y, w, h, aSample, cur );
++            glFlush();   // let the driver start each tile right away
++        }
++    }
++
++    glMemoryBarrier( GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT );
++    glUseProgram( 0 );
++    glFinish();
++
++    if( aFrame.game )
++    {
++        m_histCur = 1 - m_histCur;
++        m_historyValid = true;
++        m_prevNC = aFrame.camNC;
++        m_prevHR = aFrame.camHalfRight;
++        m_prevHU = aFrame.camHalfUp;
++        m_prevPos = aFrame.camPos;
++        m_prevDir = aFrame.camDir;
++        m_prevOrtho = aFrame.ortho;
++    }
++
++    m_lastMs = std::chrono::duration<double, std::milli>(
++                       std::chrono::steady_clock::now() - t0 ).count();
++    wxLogTrace( traceRtGpu, wxT( "GPU sample %d/%d %dx%d%s in %.1f ms" ), aSample + 1,
++                SampleCount( aFrame ), aFrame.width, aFrame.height,
++                aFrame.interactive ? wxT( " (interactive)" ) : wxT( "" ), m_lastMs );
++    return true;
++}
++
++
++void RT_GPU_RENDERER::Blit( int aX, int aY, int aW, int aH )
++{
++    if( !m_texColor )
++        return;
++
++    if( aW <= 0 || aH <= 0 )
++    {
++        aW = m_texW;
++        aH = m_texH;
++    }
++
++    // Interactive frames are rendered smaller: scale them up smoothly
++    const GLenum filter = ( aW == m_texW && aH == m_texH ) ? GL_NEAREST : GL_LINEAR;
++
++    GLint drawFbo = 0;
++    glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo );
++    glBindFramebuffer( GL_READ_FRAMEBUFFER, m_fbo );
++    glBlitFramebuffer( 0, 0, m_texW, m_texH, aX, aY, aX + aW, aY + aH, GL_COLOR_BUFFER_BIT,
++                       filter );
++    glBindFramebuffer( GL_READ_FRAMEBUFFER, 0 );
++    glBindFramebuffer( GL_DRAW_FRAMEBUFFER, drawFbo );
++}
++
++
++bool RT_GPU_RENDERER::ReadPixels( std::vector<uint8_t>& aOut )
++{
++    if( !m_texColor )
++        return false;
++
++    aOut.resize( (size_t) m_texW * m_texH * 4 );
++    glBindTexture( GL_TEXTURE_2D, m_texColor );
++    glPixelStorei( GL_PACK_ALIGNMENT, 1 );
++    glGetTexImage( GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, aOut.data() );
++    glBindTexture( GL_TEXTURE_2D, 0 );
++    return true;
++}
++
++
++void RT_GPU_RENDERER::Release()
++{
++    if( m_texColor )
++    {
++        GLuint t[8] = { m_texAccum, m_texColor, m_texNormal, m_texPos, m_texHistColor[0],
++                        m_texHistColor[1], m_texHistPos[0], m_texHistPos[1] };
++        glDeleteTextures( 8, t );
++        m_texAccum = m_texColor = m_texNormal = m_texPos = 0;
++        m_texHistColor[0] = m_texHistColor[1] = m_texHistPos[0] = m_texHistPos[1] = 0;
++        m_historyValid = false;
++    }
++
++    if( m_fbo )
++    {
++        glDeleteFramebuffers( 1, &m_fbo );
++        m_fbo = 0;
++    }
++
++    if( m_ssbo[0] )
++    {
++        glDeleteBuffers( 3, m_ssbo );
++        m_ssbo[0] = m_ssbo[1] = m_ssbo[2] = 0;
++    }
++
++    if( m_hits )
++    {
++        glDeleteBuffers( 2, m_rays );
++        glDeleteBuffers( 2, m_counts );
++        glDeleteBuffers( 1, &m_hits );
++        m_rays[0] = m_rays[1] = m_counts[0] = m_counts[1] = m_hits = 0;
++    }
++
++    for( GLuint& p : m_programs )
++    {
++        if( p )
++            glDeleteProgram( p );
++
++        p = 0;
++    }
++
++    m_texW = m_texH = 0;
++    m_nodeCount = 0;
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.h b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.h
+new file mode 100644
+index 00000000..b893779d
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_renderer.h
+@@ -0,0 +1,122 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend (compute shaders) — OpenGL 4.3 dispatcher.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef RT_GPU_RENDERER_H
++#define RT_GPU_RENDERER_H
++
++#include <kicad_gl/kiglad.h>
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "rt_gpu_frame.h"
++
++class RT_GPU_SCENE;
++
++/**
++ * Runs the raytracer as a chain of small compute kernels (gpu/shaders/kernels.glsl):
++ *
++ *   per tile: gen → per bounce level [trace, local, spawn] → final
++ *
++ * One call to RenderSample() computes one antialiasing sample of the whole frame and adds it
++ * to the accumulation texture, so the caller can show the image progressively and keep the UI
++ * responsive.  A single big kernel was ~5x slower on NVIDIA (register pressure).
++ *
++ * Requires a current OpenGL >= 4.3 context; the caller makes it current.
++ */
++class RT_GPU_RENDERER
++{
++public:
++    RT_GPU_RENDERER() = default;
++    ~RT_GPU_RENDERER();
++
++    /// True if the current context exposes OpenGL 4.3 (compute shaders + SSBOs).
++    static bool IsSupported();
++
++    /// True if the user asked for it (KICAD_RT_GPU=1 for now) and the context supports it.
++    static bool IsEnabled();
++
++    /// Compile the kernels.  Safe to call more than once.
++    bool Init();
++
++    /// Upload the flattened scene.  Call after every RENDER_3D_RAYTRACE_BASE::Reload().
++    void Upload( const RT_GPU_SCENE& aScene );
++
++    /// Number of antialiasing samples a full-quality frame needs (5 with AA, 1 otherwise).
++    static int SampleCount( const RT_GPU_FRAME& aFrame );
++
++    /// Render antialiasing sample aSample (0 clears the accumulation) for the whole frame.
++    bool RenderSample( const RT_GPU_FRAME& aFrame, int aSample );
++
++    /// Forget the temporal history (scene or settings changed).  Game mode only.
++    void ResetHistory() { m_historyValid = false; }
++
++    /// Copy the last result to the currently bound draw framebuffer at (aX, aY), scaled to
++    /// aW x aH (0 = native size; a smaller interactive frame is scaled up with linear filtering).
++    void Blit( int aX, int aY, int aW = 0, int aH = 0 );
++
++    /// Read the last result as RGBA8, bottom row first (same as the CPU PBO).
++    bool ReadPixels( std::vector<uint8_t>& aOut );
++
++    void Release();
++
++    const std::string& GetError() const { return m_error; }
++    bool   HasScene() const { return m_nodeCount > 0; }
++    double LastRenderMs() const { return m_lastMs; }
++
++private:
++    enum KERNEL { K_GEN = 0, K_TRACE, K_LOCAL, K_SPAWN, K_FINAL, K_COUNT };
++
++    bool  compileKernel( int aKernel );
++    void  ensureTargets( int aW, int aH );
++    void  ensureStateBuffers();
++    void  setUniforms( GLuint aProgram, const RT_GPU_FRAME& aFrame );
++    void  dispatch( int aKernel, int aX, int aY, int aW, int aH, int aSample, int aCur );
++
++    GLuint m_programs[K_COUNT] = {};
++    GLuint m_ssbo[3] = { 0, 0, 0 };   ///< nodes, prims, data
++    GLuint m_rays[2] = { 0, 0 };      ///< ray slots, ping-pong between bounce levels
++    GLuint m_counts[2] = { 0, 0 };    ///< rays per pixel
++    GLuint m_hits = 0;
++    GLuint m_texAccum = 0;
++    GLuint m_texColor = 0;
++    GLuint m_texNormal = 0;
++    GLuint m_texPos = 0;
++    GLuint m_texHistColor[2] = { 0, 0 };   ///< game mode: accumulated colour (a = samples)
++    GLuint m_texHistPos[2] = { 0, 0 };     ///< game mode: first-hit position of the history
++    int    m_histCur = 0;
++    bool   m_historyValid = false;
++    SFVEC3F m_prevNC, m_prevHR, m_prevHU, m_prevPos, m_prevDir;
++    bool   m_prevOrtho = false;
++    GLuint m_fbo = 0;
++    int    m_texW = 0;
++    int    m_texH = 0;
++    int    m_nodeCount = 0;
++    int    m_maxRecursion = 1;
++    uint32_t m_perlinOffset = 0;
++    double m_lastMs = 0.0;
++    bool   m_initFailed = false;
++    std::string m_error;
++
++    static constexpr int TILE = 512;   ///< pixels per side of a tile (state buffers are per tile)
++    static constexpr int SLOTS = 4;    ///< secondary rays kept per pixel and bounce level
++};
++
++#endif // RT_GPU_RENDERER_H
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp
+new file mode 100644
+index 00000000..ca8ba3d1
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp
+@@ -0,0 +1,744 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend (compute shader) — scene exporter.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "rt_gpu_frame.h"
++#include "rt_gpu_scene.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <functional>
++#include <typeinfo>
++
++#include "../light.h"
++
++#include "../accelerators/bvh_pbrt.h"
++#include "../material.h"
++#include "../PerlinNoise.h"
++#include "../shapes2D/4pt_polygon_2d.h"
++#include "../shapes2D/filled_circle_2d.h"
++#include "../shapes2D/layer_item_2d.h"
++#include "../shapes2D/polygon_2d.h"
++#include "../shapes2D/ring_2d.h"
++#include "../shapes2D/round_segment_2d.h"
++#include "../shapes2D/triangle_2d.h"
++#include "../shapes3D/cylinder_3d.h"
++#include "../shapes3D/dummy_block_3d.h"
++#include "../shapes3D/frustum_3d.h"
++#include "../shapes3D/layer_item_3d.h"
++#include "../shapes3D/plane_3d.h"
++#include "../shapes3D/round_segment_3d.h"
++#include "../shapes3D/triangle_3d.h"
++
++// Must match gpu/*.glsl
++namespace
++{
++enum : uint32_t
++{
++    S2_CIRCLE = 0, S2_CSG = 1, S2_POLYGON = 2, S2_DUMMY = 3, S2_POLY4PT = 4,
++    S2_RING = 5, S2_ROUNDSEG = 6, S2_TRIANGLE = 7
++};
++
++enum : uint32_t
++{
++    T3_TRIANGLE = 0, T3_LAYER = 1, T3_CYLINDER = 2, T3_CONE = 3, T3_ROUNDSEG = 4,
++    T3_PLANE = 5, T3_DUMMY = 6
++};
++
++enum : uint32_t
++{
++    G_NONE = 0, G_BOARD = 1, G_COPPER = 2, G_SOLDERMASK = 3, G_PLATED = 4,
++    G_PLASTIC = 5, G_PLASTIC_SHINE = 6, G_BRUSHED = 7, G_SILK = 8
++};
++
++uint32_t floatBits( float aValue )
++{
++    uint32_t u;
++    std::memcpy( &u, &aValue, sizeof( u ) );
++    return u;
++}
++} // namespace
++
++
++void RT_GPU_SCENE::putF( float aValue )
++{
++    m_data.push_back( floatBits( aValue ) );
++}
++
++
++void RT_GPU_SCENE::Clear()
++{
++    m_nodes.clear();
++    m_prims.clear();
++    m_data.clear();
++    m_objMap.clear();
++    m_shapeMap.clear();
++    m_matMap.clear();
++    m_perlinOffset = 0;
++    m_unsupported = 0;
++    m_unsupportedTypes.clear();
++    m_gridCells = 0;
++    m_gridItems = 0;
++    m_maxRecursion = 0;
++    m_fallbackShape = UINT32_MAX;
++}
++
++
++void RT_GPU_SCENE::ConvertLights( const std::list<LIGHT*>& aLights,
++                                  std::vector<RT_GPU_LIGHT>& aOut )
++{
++    aOut.clear();
++
++    for( const LIGHT* light : aLights )
++    {
++        RT_GPU_LIGHT l;
++        l.castShadows = light->GetCastShadows();
++
++        if( auto d = dynamic_cast<const DIRECTIONAL_LIGHT*>( light ) )
++        {
++            l.type = 0;
++            l.vec = d->m_inv_direction;
++            l.color = d->m_color;
++        }
++        else if( auto p = dynamic_cast<const POINT_LIGHT*>( light ) )
++        {
++            l.type = 1;
++            l.vec = p->m_position;
++            l.color = p->m_color;
++        }
++        else
++        {
++            continue;
++        }
++
++        aOut.push_back( l );
++    }
++}
++
++
++bool RT_GPU_SCENE::Build( const ACCELERATOR_3D* aAccelerator )
++{
++    Clear();
++
++    const BVH_PBRT* bvh = dynamic_cast<const BVH_PBRT*>( aAccelerator );
++
++    if( !bvh || !bvh->m_nodes )
++        return false;
++
++    // BVH_PBRT does not keep the node count: walk the flattened tree to find it.
++    int maxNode = 0;
++    {
++        std::vector<int> todo = { 0 };
++
++        while( !todo.empty() )
++        {
++            int n = todo.back();
++            todo.pop_back();
++            maxNode = std::max( maxNode, n );
++            const LinearBVHNode& node = bvh->m_nodes[n];
++
++            if( node.nPrimitives == 0 )
++            {
++                todo.push_back( n + 1 );
++                todo.push_back( node.secondChildOffset );
++            }
++        }
++    }
++
++    const int nodeCount = maxNode + 1;
++    m_nodes.reserve( nodeCount * 8 );
++
++    for( int i = 0; i < nodeCount; ++i )
++    {
++        const LinearBVHNode& node = bvh->m_nodes[i];
++        const SFVEC3F&       mn = node.bounds.Min();
++        const SFVEC3F&       mx = node.bounds.Max();
++        m_nodes.push_back( floatBits( mn.x ) );
++        m_nodes.push_back( floatBits( mn.y ) );
++        m_nodes.push_back( floatBits( mn.z ) );
++        m_nodes.push_back( (uint32_t) node.primitivesOffset ); // == secondChildOffset (union)
++        m_nodes.push_back( floatBits( mx.x ) );
++        m_nodes.push_back( floatBits( mx.y ) );
++        m_nodes.push_back( floatBits( mx.z ) );
++        m_nodes.push_back( (uint32_t) node.nPrimitives | ( (uint32_t) node.axis << 16 ) );
++    }
++
++    addPerlinTable();
++
++    m_prims.reserve( bvh->m_primitives.size() );
++
++    for( const OBJECT_3D* obj : bvh->m_primitives )
++        m_prims.push_back( addObject( obj ) );
++
++    return true;
++}
++
++
++void RT_GPU_SCENE::addPerlinTable()
++{
++    // material.cpp uses a static PerlinNoise(0).  Building another one with the same seed in the
++    // same binary gives exactly the same permutation table (std::default_random_engine is
++    // implementation-defined, so it must come from this process, not from a hard-coded table).
++    PerlinNoise noise( 0 );
++    m_perlinOffset = (uint32_t) m_data.size();
++
++    for( int v : noise.p )
++        putU( (uint32_t) v );
++}
++
++
++uint32_t RT_GPU_SCENE::addMaterial( const MATERIAL* aMat )
++{
++    auto it = m_matMap.find( aMat );
++
++    if( it != m_matMap.end() )
++        return it->second;
++
++    const uint32_t off = (uint32_t) m_data.size();
++    m_matMap[aMat] = off;
++
++    putF3( aMat->m_ambientColor.r, aMat->m_ambientColor.g, aMat->m_ambientColor.b );
++    putF3( aMat->m_emissiveColor.r, aMat->m_emissiveColor.g, aMat->m_emissiveColor.b );
++    putF3( aMat->m_specularColor.r, aMat->m_specularColor.g, aMat->m_specularColor.b );
++    putF( aMat->m_reflectivity );
++    putF( aMat->m_transparency );
++    putF( aMat->m_reflection );
++    putF( aMat->m_absorbance );
++    putU( aMat->m_reflectionRayCount );
++    putU( aMat->m_refractionRayCount );
++    putU( aMat->m_reflectionRecursionCount );
++    putU( aMat->m_refractionRecursionCount );
++    putU( aMat->m_castShadows ? 1 : 0 );
++
++    m_maxRecursion = std::max( { m_maxRecursion, (int) aMat->m_reflectionRecursionCount,
++                                 (int) aMat->m_refractionRecursionCount } );
++
++    uint32_t type = G_NONE;
++    float    s1 = 1.0f;
++    float    s2 = 1.0f;
++    const MATERIAL_GENERATOR* gen = aMat->m_generator;
++
++    if( auto g = dynamic_cast<const BOARD_NORMAL*>( gen ) )
++    {
++        type = G_BOARD;
++        s1 = g->m_scale;
++    }
++    else if( auto g = dynamic_cast<const COPPER_NORMAL*>( gen ) )
++    {
++        // COPPER_NORMAL::Generate returns 0 without a board generator
++        if( auto b = dynamic_cast<const BOARD_NORMAL*>( g->m_board_normal_generator ) )
++        {
++            type = G_COPPER;
++            s1 = g->m_scale;
++            s2 = b->m_scale;
++        }
++    }
++    else if( auto g = dynamic_cast<const SOLDER_MASK_NORMAL*>( gen ) )
++    {
++        if( auto c = dynamic_cast<const COPPER_NORMAL*>( g->m_copper_normal_generator ) )
++        {
++            if( auto b = dynamic_cast<const BOARD_NORMAL*>( c->m_board_normal_generator ) )
++            {
++                type = G_SOLDERMASK;
++                s1 = c->m_scale;
++                s2 = b->m_scale;
++            }
++        }
++    }
++    else if( auto g = dynamic_cast<const PLATED_COPPER_NORMAL*>( gen ) )
++    {
++        type = G_PLATED;
++        s1 = g->m_scale;
++    }
++    else if( auto g = dynamic_cast<const PLASTIC_NORMAL*>( gen ) )
++    {
++        type = G_PLASTIC;
++        s1 = g->m_scale;
++    }
++    else if( auto g = dynamic_cast<const PLASTIC_SHINE_NORMAL*>( gen ) )
++    {
++        type = G_PLASTIC_SHINE;
++        s1 = g->m_scale;
++    }
++    else if( auto g = dynamic_cast<const BRUSHED_METAL_NORMAL*>( gen ) )
++    {
++        type = G_BRUSHED;
++        s1 = g->m_scale;
++    }
++    else if( auto g = dynamic_cast<const SILK_SCREEN_NORMAL*>( gen ) )
++    {
++        type = G_SILK;
++        s1 = g->m_scale;
++    }
++
++    putU( type );
++    putF( s1 );
++    putF( s2 );
++
++    return off;
++}
++
++
++uint32_t RT_GPU_SCENE::addShape2D( const OBJECT_2D* aShape, bool aAllowCsg )
++{
++    auto it = m_shapeMap.find( aShape );
++
++    if( it != m_shapeMap.end() )
++        return it->second;
++
++    const OBJECT_2D_TYPE type = aShape->GetObjectType();
++
++    // Children of a CSG item must be written before the CSG record (they are referenced by
++    // offset), so handle CSG first.
++    if( type == OBJECT_2D_TYPE::CSG )
++    {
++        const LAYER_ITEM_2D* csg = static_cast<const LAYER_ITEM_2D*>( aShape );
++
++        if( !aAllowCsg )   // never seen in practice: KiCad does not nest CSG items
++        {
++            ++m_unsupported;
++            m_unsupportedTypes["2D:nested CSG"]++;
++            return addShape2D( csg->m_objectA, false );
++        }
++
++        const uint32_t offA = addShape2D( csg->m_objectA, false );
++        std::vector<uint32_t> offB;
++        std::vector<const OBJECT_2D*> objB;
++
++        if( csg->m_objectB != CSGITEM_EMPTY && csg->m_objectB != (void*) CSGITEM_FULL )
++        {
++            for( const OBJECT_2D* b : *csg->m_objectB )
++            {
++                offB.push_back( addShape2D( b, false ) );
++                objB.push_back( b );
++            }
++        }
++
++        const uint32_t off = (uint32_t) m_data.size();
++        m_shapeMap[aShape] = off;
++        putU( S2_CSG );
++        putU( offA );
++        putU( (uint32_t) offB.size() );
++
++        for( uint32_t b : offB )
++            putU( b );
++
++        writeCsgGrid( aShape->GetBBox(), objB );
++        return off;
++    }
++
++    const uint32_t off = (uint32_t) m_data.size();
++
++    switch( type )
++    {
++    case OBJECT_2D_TYPE::FILLED_CIRCLE:
++    {
++        auto c = static_cast<const FILLED_CIRCLE_2D*>( aShape );
++        putU( S2_CIRCLE );
++        putF2( c->m_center.x, c->m_center.y );
++        putF( c->m_radius );
++        putF( c->m_radius_squared );
++        break;
++    }
++
++    case OBJECT_2D_TYPE::POLYGON:
++    {
++        auto p = static_cast<const POLYGON_2D*>( aShape );
++        putU( S2_POLYGON );
++        putU( (uint32_t) p->m_open_segments.size() );
++        putU( (uint32_t) p->m_outers_and_holes.m_Outers.size() );
++        putU( (uint32_t) p->m_outers_and_holes.m_Holes.size() );
++
++        for( const SEGMENT_WITH_NORMALS& s : p->m_open_segments )
++        {
++            putF2( s.m_Start.x, s.m_Start.y );
++            putF2( s.m_Precalc_slope.x, s.m_Precalc_slope.y );
++            putF2( s.m_Normals.m_Start.x, s.m_Normals.m_Start.y );
++            putF2( s.m_Normals.m_End.x, s.m_Normals.m_End.y );
++        }
++
++        auto putContours = [&]( const std::vector<SEGMENTS>& aList )
++        {
++            for( const SEGMENTS& c : aList )
++            {
++                putU( (uint32_t) c.size() );
++
++                for( const POLYSEGMENT& s : c )
++                {
++                    putF2( s.m_Start.x, s.m_Start.y );
++                    putF( s.m_inv_JY_minus_IY );
++                    putF( s.m_JX_minus_IX );
++                }
++            }
++        };
++
++        putContours( p->m_outers_and_holes.m_Outers );
++        putContours( p->m_outers_and_holes.m_Holes );
++        break;
++    }
++
++    case OBJECT_2D_TYPE::DUMMYBLOCK:
++    {
++        const BBOX_2D& bb = aShape->GetBBox();
++        putU( S2_DUMMY );
++        putF2( bb.Min().x, bb.Min().y );
++        putF2( bb.Max().x, bb.Max().y );
++        break;
++    }
++
++    case OBJECT_2D_TYPE::POLYGON4PT:
++    {
++        auto p = static_cast<const POLYGON_4PT_2D*>( aShape );
++        putU( S2_POLY4PT );
++
++        for( int i = 0; i < 4; ++i )
++            putF2( p->m_segments[i].x, p->m_segments[i].y );
++
++        for( int i = 0; i < 4; ++i )
++            putF2( p->m_precalc_slope[i].x, p->m_precalc_slope[i].y );
++
++        for( int i = 0; i < 4; ++i )
++            putF2( p->m_seg_normal[i].x, p->m_seg_normal[i].y );
++
++        break;
++    }
++
++    case OBJECT_2D_TYPE::RING:
++    {
++        auto r = static_cast<const RING_2D*>( aShape );
++        putU( S2_RING );
++        putF2( r->m_center.x, r->m_center.y );
++        putF( r->m_inner_radius );
++        putF( r->m_outer_radius );
++        putF( r->m_inner_radius_squared );
++        putF( r->m_outer_radius_squared );
++        break;
++    }
++
++    case OBJECT_2D_TYPE::ROUNDSEG:
++    {
++        auto r = static_cast<const ROUND_SEGMENT_2D*>( aShape );
++        putU( S2_ROUNDSEG );
++        putF2( r->m_segment.m_Start.x, r->m_segment.m_Start.y );
++        putF2( r->m_segment.m_End.x, r->m_segment.m_End.y );
++        putF2( r->m_leftStart.x, r->m_leftStart.y );
++        putF2( r->m_leftEndMinusStart.x, r->m_leftEndMinusStart.y );
++        putF2( r->m_leftDir.x, r->m_leftDir.y );
++        putF2( r->m_rightStart.x, r->m_rightStart.y );
++        putF2( r->m_rightEndMinusStart.x, r->m_rightEndMinusStart.y );
++        putF2( r->m_rightDir.x, r->m_rightDir.y );
++        putF( r->m_radius );
++        putF( r->m_radius_squared );
++        break;
++    }
++
++    case OBJECT_2D_TYPE::TRIANGLE:
++    {
++        auto t = static_cast<const TRIANGLE_2D*>( aShape );
++        putU( S2_TRIANGLE );
++        putF2( t->p3.x, t->p3.y );
++        putF( t->m_inv_denominator );
++        putF( t->m_p2y_minus_p3y );
++        putF( t->m_p3x_minus_p2x );
++        putF( t->m_p3y_minus_p1y );
++        putF( t->m_p1x_minus_p3x );
++        break;
++    }
++
++    default:
++        // CONTAINER / BVHCONTAINER never end up inside a LAYER_ITEM.  Use an empty dummy so the
++        // object simply does not render instead of reading garbage.
++        ++m_unsupported;
++        m_unsupportedTypes[std::string( "2D:" ) + typeid( *aShape ).name() + "/t"
++                           + std::to_string( (int) type )]++;
++        putU( S2_DUMMY );
++        putF2( 1.0f, 1.0f );
++        putF2( -1.0f, -1.0f );
++        break;
++    }
++
++    m_shapeMap[aShape] = off;
++    return off;
++}
++
++
++uint32_t RT_GPU_SCENE::addObject( const OBJECT_3D* aObj )
++{
++    auto it = m_objMap.find( aObj );
++
++    if( it != m_objMap.end() )
++        return it->second;
++
++    // Material and 2D shapes are written first because the object record references them.
++    const uint32_t matOff = addMaterial( aObj->GetMaterial() );
++    uint32_t       shapeOff = 0;
++
++    const LAYER_ITEM* layer = dynamic_cast<const LAYER_ITEM*>( aObj );
++
++    if( layer )
++        shapeOff = addShape2D( layer->m_object2d );
++
++    const uint32_t off = (uint32_t) m_data.size();
++    m_objMap[aObj] = off;
++
++    auto header = [&]( uint32_t aType, const SFVEC3F& aDiffuse )
++    {
++        const BBOX_3D& bb = aObj->GetBBox();
++        putU( aType );
++        putU( matOff );
++        putF3( aDiffuse.r, aDiffuse.g, aDiffuse.b );
++        putF3( bb.Min().x, bb.Min().y, bb.Min().z );
++        putF3( bb.Max().x, bb.Max().y, bb.Max().z );
++        putF( aObj->GetModelTransparency() );
++    };
++
++    if( auto t = dynamic_cast<const TRIANGLE*>( aObj ) )
++    {
++        header( T3_TRIANGLE, SFVEC3F( 1.0f ) );
++        putF3( t->m_vertex[0].x, t->m_vertex[0].y, t->m_vertex[0].z );
++        putF3( t->m_nu, t->m_nv, t->m_nd );
++        putU( t->m_k );
++        putF2( t->m_bnu, t->m_bnv );
++        putF2( t->m_cnu, t->m_cnv );
++        putF3( t->m_n.x, t->m_n.y, t->m_n.z );
++
++        for( int i = 0; i < 3; ++i )
++            putF3( t->m_normal[i].x, t->m_normal[i].y, t->m_normal[i].z );
++
++        for( int i = 0; i < 3; ++i )
++            putU( t->m_vertexColorRGBA[i] );
++    }
++    else if( layer )
++    {
++        header( T3_LAYER, layer->m_diffusecolor );
++        putU( shapeOff );
++    }
++    else if( auto c = dynamic_cast<const TRUNCATED_CONE*>( aObj ) )   // before CYLINDER
++    {
++        header( T3_CONE, c->m_diffusecolor );
++        putF2( c->m_center.x, c->m_center.y );
++        putF( c->m_radiusMin );
++        putF( c->m_slope );
++        putF( c->m_zMin );
++        putF( c->m_zMax );
++    }
++    else if( auto c = dynamic_cast<const CYLINDER*>( aObj ) )
++    {
++        header( T3_CYLINDER, c->m_diffusecolor );
++        putF2( c->m_center.x, c->m_center.y );
++        putF( c->m_radius_squared );
++        putF( c->m_inv_radius );
++    }
++    else if( auto r = dynamic_cast<const ROUND_SEGMENT*>( aObj ) )
++    {
++        header( T3_ROUNDSEG, r->m_diffusecolor );
++        putF2( r->m_segment.m_Start.x, r->m_segment.m_Start.y );
++        putF2( r->m_segment.m_End.x, r->m_segment.m_End.y );
++        putF3( r->m_center_left.x, r->m_center_left.y, r->m_center_left.z );
++        putF3( r->m_center_right.x, r->m_center_right.y, r->m_center_right.z );
++        putF3( r->m_plane_dir_left.x, r->m_plane_dir_left.y, r->m_plane_dir_left.z );
++        putF3( r->m_plane_dir_right.x, r->m_plane_dir_right.y, r->m_plane_dir_right.z );
++        putF( r->m_radius );
++        putF( r->m_radius_squared );
++        putF( r->m_inv_radius );
++        putF( r->m_seglen_over_two_squared );
++    }
++    else if( auto p = dynamic_cast<const XY_PLANE*>( aObj ) )
++    {
++        header( T3_PLANE, p->m_diffusecolor );
++        putF3( p->m_centerPoint.x, p->m_centerPoint.y, p->m_centerPoint.z );
++        putF( p->m_xsize );
++        putF( p->m_ysize );
++    }
++    else if( auto d = dynamic_cast<const DUMMY_BLOCK*>( aObj ) )
++    {
++        header( T3_DUMMY, d->m_diffusecolor );
++    }
++    else
++    {
++        // Unknown primitive: an inverted bbox makes every slab test fail.
++        ++m_unsupported;
++        m_unsupportedTypes[std::string( "3D:" ) + typeid( *aObj ).name()]++;
++        putU( T3_DUMMY );
++        putU( matOff );
++        putF3( 0, 0, 0 );
++        putF3( 1, 1, 1 );
++        putF3( -1, -1, -1 );
++        putF( 0 );
++    }
++
++    return off;
++}
++
++
++bool RT_GPU_SCENE::Dump( const std::string& aDir, const RT_GPU_FRAME& f, const uint8_t* aRgba,
++                         int aW, int aH, int aOffX, int aOffY ) const
++{
++    auto writeBin = [&]( const char* aName, const void* aData, size_t aBytes )
++    {
++        std::string path = aDir + "/" + aName;
++        FILE*       fp = fopen( path.c_str(), "wb" );
++
++        if( !fp )
++            return false;
++
++        fwrite( aData, 1, aBytes, fp );
++        fclose( fp );
++        return true;
++    };
++
++    if( !writeBin( "nodes.bin", m_nodes.data(), m_nodes.size() * 4 )
++        || !writeBin( "prims.bin", m_prims.data(), m_prims.size() * 4 )
++        || !writeBin( "data.bin", m_data.data(), m_data.size() * 4 ) )
++    {
++        return false;
++    }
++
++    if( aRgba )
++        writeBin( "cpu.rgba", aRgba, (size_t) aW * aH * 4 );
++
++    std::string path = aDir + "/frame.json";
++    FILE*       fp = fopen( path.c_str(), "w" );
++
++    if( !fp )
++        return false;
++
++    auto v3 = [&]( const char* aKey, const SFVEC3F& v )
++    {
++        fprintf( fp, "  \"%s\": [%.9g, %.9g, %.9g],\n", aKey, v.x, v.y, v.z );
++    };
++
++    fprintf( fp, "{\n" );
++    fprintf( fp, "  \"width\": %d, \"height\": %d,\n", f.width, f.height );
++    fprintf( fp, "  \"cpu_w\": %d, \"cpu_h\": %d, \"cpu_x\": %d, \"cpu_y\": %d,\n", aW, aH, aOffX,
++             aOffY );
++    fprintf( fp, "  \"nodes\": %d, \"perlin\": %u, \"unsupported\": %zu,\n", NodeCount(),
++             m_perlinOffset, m_unsupported );
++    fprintf( fp, "  \"disp\": [%.9g, %.9g],\n", f.disp.x, f.disp.y );
++    v3( "camNC", f.camNC );
++    v3( "camHalfRight", f.camHalfRight );
++    v3( "camHalfUp", f.camHalfUp );
++    v3( "camPos", f.camPos );
++    v3( "camDir", f.camDir );
++    v3( "bgTop", f.bgTop );
++    v3( "bgBottom", f.bgBottom );
++    fprintf( fp, "  \"ortho\": %d, \"shadows\": %d, \"shadowSamples\": %d, \"spreadShadows\": %.9g,\n",
++             f.ortho ? 1 : 0, f.shadows ? 1 : 0, f.shadowSamples, f.spreadShadows );
++    fprintf( fp, "  \"reflections\": %d, \"refractions\": %d, \"spreadReflections\": %.9g, "
++                 "\"spreadRefractions\": %.9g,\n",
++             f.reflections ? 1 : 0, f.refractions ? 1 : 0, f.spreadReflections,
++             f.spreadRefractions );
++    fprintf( fp, "  \"antiAliasing\": %d, \"srgb\": %d,\n", f.antiAliasing ? 1 : 0, f.srgb ? 1 : 0 );
++    fprintf( fp, "  \"hitOffset\": %.9g, \"refrOffset\": %.9g, \"bevelThickness\": %.9g, "
++                 "\"bevelExtentFactor\": %.9g,\n",
++             f.hitOffset, f.refrOffset, f.bevelThickness, f.bevelExtentFactor );
++    fprintf( fp, "  \"unsupported_types\": {" );
++
++    for( auto it = m_unsupportedTypes.begin(); it != m_unsupportedTypes.end(); ++it )
++        fprintf( fp, "%s\"%s\": %d", it == m_unsupportedTypes.begin() ? "" : ", ",
++                 it->first.c_str(), it->second );
++
++    fprintf( fp, "},\n" );
++    fprintf( fp, "  \"lights\": [\n" );
++
++    for( size_t i = 0; i < f.lights.size(); ++i )
++    {
++        const RT_GPU_LIGHT& l = f.lights[i];
++        fprintf( fp, "    {\"type\": %d, \"vec\": [%.9g, %.9g, %.9g], \"color\": [%.9g, %.9g, %.9g], "
++                     "\"cast\": %d}%s\n",
++                 l.type, l.vec.x, l.vec.y, l.vec.z, l.color.r, l.color.g, l.color.b,
++                 l.castShadows ? 1 : 0, i + 1 < f.lights.size() ? "," : "" );
++    }
++
++    fprintf( fp, "  ]\n}\n" );
++    fclose( fp );
++    return true;
++}
++
++/*
++ * Uniform grid over a CSG item: for every cell, the indices (into the CSG B list) of the subtracted
++ * shapes whose bounding box overlaps the cell.  The shader then only tests the B shapes of the cell
++ * that contains the query point instead of the whole list (zones can subtract hundreds of holes).
++ * Exact: a B shape can only contain a point that lies inside its bounding box.
++ *
++ * Layout (right after offB[]): gx, gy, minX, minY, invCellX, invCellY, cellStart[gx*gy+1], items[].
++ * gx == 0 means "no grid, test the whole list".
++ */
++void RT_GPU_SCENE::writeCsgGrid( const BBOX_2D& aBox, const std::vector<const OBJECT_2D*>& aB )
++{
++    const size_t n = aB.size();
++    const SFVEC2F mn = aBox.Min();
++    const SFVEC2F ext = aBox.Max() - aBox.Min();
++
++    if( n < 8 || ext.x <= 0.0f || ext.y <= 0.0f )
++    {
++        putU( 0 );
++        putU( 0 );
++        putF2( 0.0f, 0.0f );
++        putF2( 0.0f, 0.0f );
++        putU( 0 );   // cellStart[0]
++        return;
++    }
++
++    // About 2 cells per subtracted shape, keeping the cells roughly square, capped at 64 x 64
++    const float target = std::min( 4096.0f, 2.0f * (float) n );
++    const float aspect = ext.x / ext.y;
++    int gx = std::clamp( (int) std::lround( std::sqrt( target * aspect ) ), 1, 64 );
++    int gy = std::clamp( (int) std::lround( std::sqrt( target / aspect ) ), 1, 64 );
++    const float invX = (float) gx / ext.x;
++    const float invY = (float) gy / ext.y;
++
++    std::vector<std::vector<uint32_t>> cells( (size_t) gx * gy );
++
++    for( size_t k = 0; k < n; ++k )
++    {
++        const BBOX_2D& b = aB[k]->GetBBox();
++        int x0 = std::clamp( (int) std::floor( ( b.Min().x - mn.x ) * invX ), 0, gx - 1 );
++        int x1 = std::clamp( (int) std::floor( ( b.Max().x - mn.x ) * invX ), 0, gx - 1 );
++        int y0 = std::clamp( (int) std::floor( ( b.Min().y - mn.y ) * invY ), 0, gy - 1 );
++        int y1 = std::clamp( (int) std::floor( ( b.Max().y - mn.y ) * invY ), 0, gy - 1 );
++
++        for( int y = y0; y <= y1; ++y )
++            for( int x = x0; x <= x1; ++x )
++                cells[(size_t) y * gx + x].push_back( (uint32_t) k );
++    }
++
++    putU( (uint32_t) gx );
++    putU( (uint32_t) gy );
++    putF2( mn.x, mn.y );
++    putF2( invX, invY );
++
++    uint32_t acc = 0;
++
++    for( const auto& c : cells )
++    {
++        putU( acc );
++        acc += (uint32_t) c.size();
++    }
++
++    putU( acc );
++
++    for( const auto& c : cells )
++        for( uint32_t k : c )
++            putU( k );
++
++    m_gridCells += cells.size();
++    m_gridItems += acc;
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.h b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.h
+new file mode 100644
+index 00000000..6435ed1f
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.h
+@@ -0,0 +1,114 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * GPU raytracing backend (compute shader) — scene exporter.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef RT_GPU_SCENE_H
++#define RT_GPU_SCENE_H
++
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++#include <list>
++#include <map>
++#include <string>
++
++#include <plugins/3dapi/xv3d_types.h>
++
++class ACCELERATOR_3D;
++class BVH_PBRT;
++class LIGHT;
++#include "rt_gpu_frame.h"
++class OBJECT_2D;
++class OBJECT_3D;
++class BBOX_2D;
++class MATERIAL;
++class MATERIAL_GENERATOR;
++
++/**
++ * Flattens the scene that RENDER_3D_RAYTRACE_BASE::Reload() builds (BVH_PBRT + its primitives,
++ * 2D shapes, materials and procedural normal generators) into three plain buffers that the
++ * compute shader (rt_gpu.comp) reads as SSBOs.  Nothing is re-tessellated: every primitive keeps
++ * its analytic description, so the GPU result matches the CPU raytracer.
++ *
++ * Layouts are documented in gpu/*.glsl (scene3d.glsl, shapes2d.glsl, shading.glsl).
++ */
++class RT_GPU_SCENE
++{
++public:
++    RT_GPU_SCENE() = default;
++
++    /// @return false if the accelerator is not a BVH_PBRT or has no nodes.
++    bool Build( const ACCELERATOR_3D* aAccelerator );
++
++    void Clear();
++
++    /// Convert RENDER_3D_RAYTRACE_BASE::m_lights (POINT_LIGHT / DIRECTIONAL_LIGHT) for the shader.
++    static void ConvertLights( const std::list<LIGHT*>& aLights, std::vector<RT_GPU_LIGHT>& aOut );
++
++    const std::vector<uint32_t>& Nodes() const { return m_nodes; }   ///< 8 words per node
++    const std::vector<uint32_t>& Prims() const { return m_prims; }   ///< object offsets in Data()
++    const std::vector<uint32_t>& Data() const { return m_data; }
++
++    /**
++     * Test helper: write nodes.bin, prims.bin, data.bin, frame.json and (if given) the CPU
++     * reference image cpu.rgba to aDir.  Used with KICAD_RT_GPU_DUMP and tools/compare_gpu.py.
++     */
++    bool Dump( const std::string& aDir, const RT_GPU_FRAME& aFrame, const uint8_t* aRgba,
++               int aW, int aH, int aOffX, int aOffY ) const;
++
++    int      NodeCount() const { return (int) ( m_nodes.size() / 8 ); }
++    uint32_t PerlinOffset() const { return m_perlinOffset; }
++
++    /// Statistics for the log.
++    size_t   ObjectCount() const { return m_objMap.size(); }
++    size_t   UnsupportedCount() const { return m_unsupported; }
++    /// Deepest reflection/refraction recursion of any material (bounce levels the GPU needs).
++    int      MaxRecursion() const { return m_maxRecursion; }
++    size_t   GridCells() const { return m_gridCells; }
++    size_t   GridItems() const { return m_gridItems; }
++
++private:
++    uint32_t addObject( const OBJECT_3D* aObj );
++    uint32_t addShape2D( const OBJECT_2D* aShape, bool aAllowCsg = true );
++    uint32_t addMaterial( const MATERIAL* aMat );
++    void     addPerlinTable();
++    void     writeCsgGrid( const BBOX_2D& aBox, const std::vector<const OBJECT_2D*>& aB );
++
++    void     putF( float aValue );
++    void     putU( uint32_t aValue ) { m_data.push_back( aValue ); }
++    void     putF2( float aX, float aY ) { putF( aX ); putF( aY ); }
++    void     putF3( float aX, float aY, float aZ ) { putF( aX ); putF( aY ); putF( aZ ); }
++
++    std::vector<uint32_t> m_nodes;
++    std::vector<uint32_t> m_prims;
++    std::vector<uint32_t> m_data;
++    uint32_t              m_perlinOffset = 0;
++    size_t                m_unsupported = 0;
++    std::map<std::string, int> m_unsupportedTypes;   ///< class name -> count (diagnostics)
++    int                   m_maxRecursion = 0;
++    size_t                m_gridCells = 0;
++    size_t                m_gridItems = 0;
++    uint32_t              m_fallbackShape = UINT32_MAX;
++
++    std::unordered_map<const OBJECT_3D*, uint32_t> m_objMap;
++    std::unordered_map<const OBJECT_2D*, uint32_t> m_shapeMap;
++    std::unordered_map<const MATERIAL*, uint32_t>  m_matMap;
++};
++
++#endif // RT_GPU_SCENE_H
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/common.glsl b/3d-viewer/3d_rendering/raytracing/gpu/shaders/common.glsl
+new file mode 100644
+index 00000000..9ad62e58
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/common.glsl
+@@ -0,0 +1,78 @@
++// ---------------------------------------------------------------------------------------------
++// common.glsl — cabecera común de todos los kernels del raytracer GPU (arquitectura por etapas).
++//
++// Cada programa = "#version 430" + "#define KERNEL_xxx" + common.glsl + shapes2d.glsl
++//                 + scene3d.glsl + shading.glsl + kernels.glsl
++//
++// Por qué etapas: con todo en un único kernel (trazar + sombrear + pila de rebotes) el estado
++// vivo era tan grande que la ocupación en NVIDIA se hundía (28 ms frente a 3 ms del trazado solo
++// en una RTX 3060). Cada etapa ahora mantiene vivo solo lo suyo.
++//
++// Estado por píxel del bloque (tile) en curso, con uSlots huecos por píxel y nivel de rebote:
++//   rayo  = 4 vec4: [o.xyz, flags] [d.xyz, -] [w.rgb, -] [absorb.rgb, -]
++//           flags = nivel (8 bits) | tipo << 8 (2 bits) | dentro << 10 | testSombras << 11
++//   hit   = 3 vec4: [t (<0 = fallo), obj (bits), uv] [N.xyz final, -] [P.xyz, -]
++// ---------------------------------------------------------------------------------------------
++layout( local_size_x = 8, local_size_y = 4 ) in;
++
++layout( std430, binding = 1 ) readonly buffer NodesBuf { vec4 nodes[]; };
++layout( std430, binding = 2 ) readonly buffer PrimsBuf { uint prims[]; };
++layout( std430, binding = 3 ) readonly buffer DataBuf  { uint D[]; };
++
++layout( std430, binding = 4 ) buffer RaysInBuf   { vec4 raysIn[]; };
++layout( std430, binding = 5 ) buffer RaysOutBuf  { vec4 raysOut[]; };
++layout( std430, binding = 6 ) buffer HitsBuf     { vec4 hits[]; };
++layout( std430, binding = 7 ) buffer CountInBuf  { uint cntIn[]; };
++layout( std430, binding = 8 ) buffer CountOutBuf { uint cntOut[]; };
++
++// Acumulado del fotograma (suma de muestras de antialiasing), salida final y datos del primer
++// impacto (para el post-proceso futuro)
++layout( rgba32f, binding = 0 ) uniform image2D accumImage;
++layout( rgba8,   binding = 1 ) uniform writeonly image2D outImage;
++layout( rgba32f, binding = 2 ) uniform writeonly image2D outNormalShadow;
++layout( rgba32f, binding = 3 ) uniform image2D outPosDepth;   // R/W: la usa FINAL para reproyectar
++
++// Modo juego: historial temporal (ping-pong). histColor.a = nº de muestras acumuladas
++layout( rgba32f, binding = 4 ) uniform readonly image2D histColorIn;
++layout( rgba32f, binding = 5 ) uniform writeonly image2D histColorOut;
++layout( rgba32f, binding = 6 ) uniform readonly image2D histPosIn;
++layout( rgba32f, binding = 7 ) uniform writeonly image2D histPosOut;
++
++uniform int   uNumNodes;
++uniform ivec2 uSize;          // tamaño de la ventana (CAMERA::GetWindowSize)
++uniform ivec2 uTileOrigin;    // origen del bloque en curso
++uniform ivec2 uTileSize;      // tamaño del bloque (los buffers de estado son de este tamaño)
++uniform int   uSlots;         // huecos por píxel y nivel
++uniform int   uSample;        // muestra de antialiasing en curso (0..uNumSamples-1)
++uniform int   uNumSamples;    // 1 sin AA, 5 con AA (mismas posiciones que la CPU)
++uniform vec2  uDisp;          // desplazamiento de muestreo (DISP_FACTOR o 0 en ortográfica)
++uniform vec3  uCamNC;         // m_frustum.nc
++uniform vec3  uCamHalfRight;  // m_right * nw / 2
++uniform vec3  uCamHalfUp;     // m_up * nh / 2
++uniform vec3  uCamPos;
++uniform vec3  uCamDir;
++uniform int   uOrtho;
++uniform vec3  uBgTop;
++uniform vec3  uBgBot;
++uniform int   uSRGB;          // convertir a sRGB al escribir
++uniform uint  uSeed;
++uniform int   uPreviewScale;
++uniform int   uRayCap;
++uniform int   uStochastic;    // 1: modo juego (1 luz con sombra al azar por píxel y fotograma)
++uniform vec2  uJitter;        // desplazamiento subpíxel del fotograma (modo juego)
++uniform int   uTemporal;      // 1: FINAL acumula con el historial reproyectado
++uniform int   uHistoryValid;  // 0: no hay historial utilizable (primer fotograma, cambio de escena)
++uniform int   uMaxHistory;    // muestras máximas a acumular con la cámara quieta
++uniform int   uMoveHistory;   // muestras máximas del historial mientras la cámara se mueve
++uniform int   uMoving;
++uniform vec3  uPrevCamNC;
++uniform vec3  uPrevCamHalfRight;
++uniform vec3  uPrevCamHalfUp;
++uniform vec3  uPrevCamPos;
++uniform vec3  uPrevCamDir;
++uniform int   uPrevOrtho;        // >0: máx. rayos de reflexión/refracción por impacto (modo interactivo)  // >1 en modo movimiento: un píxel de cada N×N
++
++const float FLT_INF   = 1.0 / 0.0;
++const float FLT_MAX_F = 3.4028235e+38;
++
++const int K_REFL = 0, K_REFR = 1, K_PRIMARY = 2;
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/embed_shader.cmake b/3d-viewer/3d_rendering/raytracing/gpu/shaders/embed_shader.cmake
+new file mode 100644
+index 00000000..534d00a7
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/embed_shader.cmake
+@@ -0,0 +1,48 @@
++# embed_shader.cmake — joins the GPU raytracer shader library and writes a C++ header that embeds
++# it as an array of raw string literals (<= 8000 chars each; MSVC rejects huge literals).
++#
++#   cmake -DSHADER_DIR=<dir with *.glsl> -DOUT_HEADER=<rt_gpu_shader.h> -P embed_shader.cmake
++#
++# Source = common + shapes2d + scene3d + shading + kernels (without #version).  RT_GPU_RENDERER
++# compiles it once per kernel, prefixed with "#version 430\n#define KERNEL_<name>\n".
++
++set( SRC "" )
++
++foreach( PART common shapes2d scene3d shading kernels )
++    file( READ "${SHADER_DIR}/${PART}.glsl" CONTENT )
++    string( APPEND SRC "${CONTENT}\n" )
++endforeach()
++
++string( LENGTH "${SRC}" LEN )
++set( OUT "// Generated by embed_shader.cmake from 3d_rendering/raytracing/gpu/shaders. Do not edit.\n" )
++string( APPEND OUT "#pragma once\n\nstatic const char* const RT_GPU_SHADER_SOURCE[] = {\n" )
++
++set( POS 0 )
++set( COUNT 0 )
++
++while( POS LESS LEN )
++    math( EXPR REMAIN "${LEN} - ${POS}" )
++    set( CHUNK 8000 )
++
++    if( REMAIN LESS CHUNK )
++        set( CHUNK ${REMAIN} )
++    endif()
++
++    string( SUBSTRING "${SRC}" ${POS} ${CHUNK} PIECE )
++    string( APPEND OUT "    R\"KIRTGPU(${PIECE})KIRTGPU\",\n" )
++    math( EXPR POS "${POS} + ${CHUNK}" )
++    math( EXPR COUNT "${COUNT} + 1" )
++endwhile()
++
++string( APPEND OUT "};\n\nstatic const int RT_GPU_SHADER_SOURCE_COUNT = ${COUNT};\n" )
++
++# Only touch the file when the content changes (avoids needless rebuilds)
++if( EXISTS "${OUT_HEADER}" )
++    file( READ "${OUT_HEADER}" OLD )
++else()
++    set( OLD "" )
++endif()
++
++if( NOT OLD STREQUAL OUT )
++    file( WRITE "${OUT_HEADER}" "${OUT}" )
++endif()
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/kernels.glsl b/3d-viewer/3d_rendering/raytracing/gpu/shaders/kernels.glsl
+new file mode 100644
+index 00000000..584ec835
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/kernels.glsl
+@@ -0,0 +1,461 @@
++// ---------------------------------------------------------------------------------------------
++// kernels.glsl — etapas del raytracer GPU. Cada programa define uno de:
++//   KERNEL_GEN    rayo de cámara de la muestra uSample → nivel 0 (y borra el acumulado si es la 1ª)
++//   KERNEL_TRACE  recorre el BVH para los rayos del nivel; completa el peso con la t del impacto
++//   KERNEL_LOCAL  parte local de shadeHit (luces + sombras, recortada a 1.0) → acumulado
++//   KERNEL_SPAWN  reflexiones / refracciones → siguiente nivel; fallos → fondo
++//   KERNEL_FINAL  acumulado / nº de muestras → sRGB → imagen
++// Juntas equivalen a RENDER_3D_RAYTRACE_BASE::shadeHit (ver shading.glsl para las fórmulas).
++// ---------------------------------------------------------------------------------------------
++
++bool pixelInfo( out ivec2 px, out uint idx )
++{
++    ivec2 lp = ivec2( gl_GlobalInvocationID.xy );
++    px = ivec2( 0 ); idx = 0u;
++    if( lp.x >= uTileSize.x || lp.y >= uTileSize.y ) return false;
++    px = uTileOrigin + lp * uPreviewScale;
++    if( px.x >= uSize.x || px.y >= uSize.y ) return false;
++    idx = uint( lp.y * uTileSize.x + lp.x );
++    return true;
++}
++
++vec3 bgAt( ivec2 px )
++{
++    float posY = float( px.y ) / float( uSize.y );
++    return uBgTop * posY + uBgBot * ( 1.0 - posY );
++}
++
++uint slotOf( uint idx, int i ) { return ( idx * uint( uSlots ) + uint( i ) ); }
++
++uint packFlags( uint level, int kind, bool inside, bool testShadow )
++{
++    return ( level & 0xFFu ) | ( uint( kind ) << 8 ) | ( inside ? 1024u : 0u )
++           | ( testShadow ? 2048u : 0u );
++}
++
++void seedRng( ivec2 px, uint salt )
++{
++    g_rng = pcg( uint( px.x ) * 1973u + uint( px.y ) * 9277u + uSeed * 26699u
++                 + uint( uSample ) * 7919u + salt * 104729u ) | 1u;
++}
++
++// Rayo leído de un buffer de estado
++struct SlotRay
++{
++    vec3 o, d, w, absorb;
++    uint level;
++    int  kind;
++    bool inside, testShadow;
++};
++
++SlotRay readRayIn( uint s )
++{
++    vec4 a = raysIn[4u * s], b = raysIn[4u * s + 1u], c = raysIn[4u * s + 2u],
++         e = raysIn[4u * s + 3u];
++    uint f = floatBitsToUint( a.w );
++    SlotRay r;
++    r.o = a.xyz; r.d = b.xyz; r.w = c.xyz; r.absorb = e.xyz;
++    r.level = f & 0xFFu; r.kind = int( ( f >> 8 ) & 3u );
++    r.inside = ( f & 1024u ) != 0u; r.testShadow = ( f & 2048u ) != 0u;
++    return r;
++}
++
++void writeRayOut( uint s, vec3 o, vec3 d, vec3 w, vec3 absorb, uint flags )
++{
++    raysOut[4u * s]      = vec4( o, uintBitsToFloat( flags ) );
++    raysOut[4u * s + 1u] = vec4( d, 0.0 );
++    raysOut[4u * s + 2u] = vec4( w, 0.0 );
++    raysOut[4u * s + 3u] = vec4( absorb, 0.0 );
++}
++
++struct SlotHit
++{
++    bool  found;
++    float t;
++    uint  obj;
++    vec2  uv;
++    vec3  N, P;
++};
++
++SlotHit readHit( uint s )
++{
++    vec4 a = hits[3u * s], b = hits[3u * s + 1u], c = hits[3u * s + 2u];
++    SlotHit h;
++    h.found = a.x >= 0.0; h.t = a.x; h.obj = floatBitsToUint( a.y ); h.uv = a.zw;
++    h.N = b.xyz; h.P = c.xyz;
++    return h;
++}
++
++// Rama de refracción de un impacto (la usan LOCAL y SPAWN con la misma fórmula)
++bool refractionBranch( SlotRay r, SlotHit h, uint m, out float T, out bool refrOk, out vec3 refrDir )
++{
++    T = F( h.obj + 11u );
++    refrOk = false; refrDir = vec3( 0.0 );
++    bool doRefr = uPreview == 0 && T > 0.0 && uRefractions != 0 && r.level < D[m + 16u];
++    if( !doRefr ) return false;
++    const float airIndex = 1.000293, glassIndex = 1.49;
++    float ratio = r.inside ? glassIndex / airIndex : airIndex / glassIndex;
++    float cosI = -dot( h.N, r.d );
++    float sin2T = ratio * ratio * max( 0.0, 1.0 - cosI * cosI );
++    if( sin2T < 1.0 )
++    {
++        refrOk = true;
++        refrDir = normalize( ratio * r.d + ( ratio * cosI - sqrt( 1.0 - sin2T ) ) * h.N );
++    }
++    return true;
++}
++
++void addAccum( ivec2 px, vec3 c )
++{
++    if( c == vec3( 0.0 ) ) return;
++    vec4 a = imageLoad( accumImage, px );
++    imageStore( accumImage, px, vec4( a.rgb + c, 1.0 ) );
++}
++
++// ============================================================================================
++#ifdef KERNEL_GEN
++// CAMERA::MakeRay( SFVEC2F ): los NDC se interpolan linealmente → fórmula continua
++Ray cameraRay( vec2 winPos )
++{
++    vec2 ndc = 2.0 * ( winPos + 0.5 ) / vec2( uSize ) - 1.0;
++    vec3 o = uCamNC + uCamHalfUp * ndc.y + uCamHalfRight * ndc.x;
++    vec3 d = uOrtho != 0 ? ( -uCamDir + vec3( FLT_EPS ) ) : normalize( o - uCamPos );
++    return makeRay( o, d );
++}
++
++void main()
++{
++    ivec2 px; uint idx;
++    if( !pixelInfo( px, idx ) ) return;
++    if( uSample == 0 ) imageStore( accumImage, px, vec4( 0.0 ) );
++
++    // Mismas posiciones que renderBlockTracing: X0Y0 y, con AA, X1Y1, X1Y0, X0Y1 y X1Y1_half
++    vec2 off = uDisp;
++    if( uTemporal != 0 )    off = uJitter - 0.25;   // modo juego: subpíxel distinto en cada fotograma
++    else if( uSample == 1 ) off = vec2( 0.5, 0.5 );
++    else if( uSample == 2 ) off = vec2( 0.5 - uDisp.x, uDisp.y );
++    else if( uSample == 3 ) off = vec2( uDisp.x, 0.5 - uDisp.y );
++    else if( uSample == 4 ) off = vec2( 0.25 - uDisp.x, 0.25 - uDisp.y );
++
++    Ray r = cameraRay( vec2( px ) + off );
++    writeRayOut( slotOf( idx, 0 ), r.o, r.d, vec3( 1.0 ), vec3( 0.0 ),
++                 packFlags( 0u, K_PRIMARY, false, uShadows != 0 ) );
++    cntOut[idx] = 1u;
++}
++#endif
++
++// ============================================================================================
++#ifdef KERNEL_TRACE
++void main()
++{
++    ivec2 px; uint idx;
++    if( !pixelInfo( px, idx ) ) return;
++    uint n = cntIn[idx];
++    for( uint i = 0u; i < n; ++i )
++    {
++        uint    s = slotOf( idx, int( i ) );
++        SlotRay sr = readRayIn( s );
++        Ray     r = makeRay( sr.o, sr.d );
++        Hit     h;
++        if( traverse( r, FLT_INF, false, h ) )
++        {
++            finishHit( r, h );
++            // peso definitivo: depende de la t de este impacto
++            vec3 w = sr.w;
++            if( sr.kind == K_REFL )      w *= 1.0 / ( 1.0 + 0.75 * h.t * h.t );
++            else if( sr.kind == K_REFR ) w *= 1.0 / ( sr.absorb * h.t + 1.0 );
++            raysIn[4u * s + 2u] = vec4( w, 0.0 );
++            hits[3u * s]      = vec4( h.t, uintBitsToFloat( h.obj ), h.uv );
++            hits[3u * s + 1u] = vec4( h.N, 0.0 );
++            hits[3u * s + 2u] = vec4( h.P, 0.0 );
++            if( sr.kind == K_PRIMARY && uSample == 0 )
++            {
++                imageStore( outNormalShadow, px, vec4( h.N, 1.0 ) );
++                imageStore( outPosDepth, px, vec4( h.P, h.t ) );
++            }
++        }
++        else
++        {
++            hits[3u * s] = vec4( -1.0, 0.0, 0.0, 0.0 );
++            if( sr.kind == K_PRIMARY && uSample == 0 )
++            {
++                imageStore( outNormalShadow, px, vec4( 0.0, 0.0, 0.0, 1.0 ) );
++                imageStore( outPosDepth, px, vec4( 0.0 ) );
++            }
++        }
++    }
++}
++#endif
++
++// ============================================================================================
++#ifdef KERNEL_LOCAL
++void main()
++{
++    ivec2 px; uint idx;
++    if( !pixelInfo( px, idx ) ) return;
++    seedRng( px, 1u );
++    vec3 bg = bgAt( px );
++    vec3 add = vec3( 0.0 );
++    uint n = cntIn[idx];
++    for( uint i = 0u; i < n; ++i )
++    {
++        uint    s = slotOf( idx, int( i ) );
++        SlotHit h = readHit( s );
++        if( !h.found ) continue;
++        SlotRay sr = readRayIn( s );
++        uint m = D[h.obj + 1u];
++        if( sr.level > 7u ) { add += sr.w * ( matEmissive( m ) + matAmbient( m ) ); continue; }
++
++        float T; bool refrOk; vec3 refrDir;
++        float keep = 1.0;
++        if( refractionBranch( sr, h, m, T, refrOk, refrDir ) )
++        {
++            keep = 1.0 - T;
++            if( !refrOk ) add += sr.w * T * bg;   // reflexión total interna: fondo
++        }
++
++        vec3 diffuse = objDiffuse( h.obj, h.uv );
++        vec3 hp = h.P + h.N * uHitOffset;
++        vec3 col = matEmissive( m ) + matAmbient( m );
++
++        // Modo juego: en vez de un rayo de sombra por luz, se suma la luz de todas las que
++        // proyectan sombra (S) y se prueba UNA, elegida con probabilidad proporcional a su
++        // aportación: col += S · V_j es insesgado y nunca supera S. La acumulación temporal
++        // promedia el resultado (y el jitter del rayo da sombras suaves).
++        bool  stoch = uStochastic != 0 && sr.testShadow;
++        vec3  S = vec3( 0.0 );
++        float sumL = 0.0;
++
++        // Una sola llamada a traverse() en el kernel: el bucle de luces solo prepara los rayos
++        // en modo exacto; en modo juego el rayo se traza después del bucle.
++        for( int l = 0; l < uNumLights; ++l )
++        {
++            vec3 toL, lc; float dist;
++            lightParams( l, hp, toL, lc, dist );
++            float NdotL = dot( h.N, toL );
++            if( NdotL < FLT_EPS ) continue;
++            col += matAmbient( m );   // Shade() siempre suma el ambiente de la luz
++            vec3 term = blinnPhongTerm( m, sr.d, h.N, NdotL, diffuse, toL, lc );
++            bool casts = sr.testShadow && uLightCast[l] != 0;
++            if( !casts ) { col += term; continue; }
++            if( stoch )
++            {
++                S += term;
++                sumL += dot( term, vec3( 0.2126, 0.7152, 0.0722 ) ) + 1e-6;
++                continue;
++            }
++            // modo exacto (como KiCad): nivel > 0 un rayo duro; nivel 0 N muestras suaves
++            int   ns  = sr.level > 0u ? 1 : max( uShadowSamples, 1 );
++            float inc = 1.0 / float( ns );
++            float att = 1.0;
++            for( int k = 0; k < ns; ++k )
++            {
++                // modo juego: siempre con jitter (la acumulación temporal da la sombra suave)
++                // modo juego quieto: con jitter (la acumulación da la sombra suave); moviendo: rayo
++                // exacto, para que la sombra no tiemble entre fotogramas
++                bool jit = k > 0 || ( uTemporal != 0 && uMoving == 0 );
++                vec3 d = jit ? normalize( toL + randHemi() * uSpreadShadows ) : toL;
++                Hit hs;
++                if( traverse( makeRay( hp, d ), dist, true, hs ) ) att -= inc;
++            }
++            att = max( att, 0.0 );
++            if( att > FLT_EPS ) col += att * term;
++        }
++
++        if( stoch && sumL > 0.0 )
++        {
++            // elegir la luz j con probabilidad ∝ luminancia de su término
++            float u = rand01() * sumL;
++            vec3  toJ = vec3( 0.0, 0.0, 1.0 );
++            float distJ = FLT_INF;
++            float acc = 0.0;
++            for( int l = 0; l < uNumLights; ++l )
++            {
++                vec3 toL, lc; float dist;
++                lightParams( l, hp, toL, lc, dist );
++                float NdotL = dot( h.N, toL );
++                if( NdotL < FLT_EPS || uLightCast[l] == 0 ) continue;
++                vec3 term = blinnPhongTerm( m, sr.d, h.N, NdotL, diffuse, toL, lc );
++                acc += dot( term, vec3( 0.2126, 0.7152, 0.0722 ) ) + 1e-6;
++                toJ = toL; distJ = dist;
++                if( acc >= u ) break;
++            }
++            vec3 d = normalize( toJ + randHemi() * uSpreadShadows );
++            Hit hs;
++            if( !traverse( makeRay( hp, d ), distJ, true, hs ) ) col += S;
++        }
++
++        add += sr.w * keep * min( col, vec3( 1.0 ) );
++    }
++    addAccum( px, add );
++}
++#endif
++
++// ============================================================================================
++#ifdef KERNEL_SPAWN
++void main()
++{
++    ivec2 px; uint idx;
++    if( !pixelInfo( px, idx ) ) return;
++    seedRng( px, 2u );
++    vec3 bg = bgAt( px );
++    vec3 add = vec3( 0.0 );
++    uint n = cntIn[idx];
++    int  out_n = 0;
++    for( uint i = 0u; i < n; ++i )
++    {
++        uint    s = slotOf( idx, int( i ) );
++        SlotRay sr = readRayIn( s );
++        SlotHit h = readHit( s );
++        if( !h.found )
++        {
++            if( sr.kind != K_REFL ) add += sr.w * bg;   // primario o refracción sin impacto
++            continue;                                   // reflexión sin impacto: nada
++        }
++        if( sr.level > 7u || uPreview != 0 ) continue;
++
++        uint  m = D[h.obj + 1u];
++        float T; bool refrOk; vec3 refrDir;
++        bool  doRefr = refractionBranch( sr, h, m, T, refrOk, refrDir );
++        float keep = doRefr ? 1.0 - T : 1.0;
++        vec3  diffuse = objDiffuse( h.obj, h.uv );
++        vec3  hp = h.P + h.N * uHitOffset;
++
++        float refl = matReflection( m );
++        if( refl > 0.0 && uReflections != 0 && sr.level < D[m + 15u] )
++        {
++            uint nR = max( D[m + 13u], 1u );
++            if( uRayCap > 0 ) nR = min( nR, uint( uRayCap ) );
++            vec3 rv = sr.d - 2.0 * dot( sr.d, h.N ) * h.N;
++            vec3 pre = sr.w * keep * ( diffuse + matSpecular( m ) ) * refl / float( nR );
++            for( uint j = 0u; j < nR && out_n < uSlots; ++j )
++            {
++                vec3 d = ( j == 0u ) ? rv : normalize( rv + randHemi() * uSpreadReflections );
++                writeRayOut( slotOf( idx, out_n++ ), hp, d, pre, vec3( 0.0 ),
++                             packFlags( sr.level + 1u, K_REFL, false, sr.testShadow ) );
++            }
++        }
++
++        if( doRefr && refrOk )
++        {
++            uint nT = max( D[m + 14u], 1u );
++            if( uRayCap > 0 ) nT = min( nT, uint( uRayCap ) );
++            vec3 start = sr.o + sr.d * ( h.t + uRefrOffset );
++            vec3 pre = sr.w * T / float( nT );
++            vec3 ab = ( vec3( 1.0 ) - diffuse ) * ( 1.0 - T ) * matAbsorbance( m );
++            for( uint j = 0u; j < nT && out_n < uSlots; ++j )
++            {
++                vec3 d = ( j == 0u ) ? refrDir : normalize( refrDir + randHemi() * uSpreadRefractions );
++                writeRayOut( slotOf( idx, out_n++ ), start, d, pre, ab,
++                             packFlags( sr.level + 1u, K_REFR, !sr.inside, false ) );
++            }
++        }
++    }
++    cntOut[idx] = uint( out_n );
++    addAccum( px, add );
++}
++#endif
++
++// ============================================================================================
++#ifdef KERNEL_FINAL
++vec3 linearToSRGB( vec3 c )
++{
++    c = clamp( c, 0.0, 1.0 );
++    return mix( pow( c, vec3( 1.0 / 2.4 ) ) * 1.055 - 0.055, c * 12.92,
++                lessThan( c, vec3( 0.0031308 ) ) );
++}
++
++// Proyecta un punto del mundo con una cámara → coordenadas de píxel (inversa de cameraRay).
++// false si queda detrás de la cámara.
++bool projectWith( vec3 P, vec3 nc, vec3 hr, vec3 hu, vec3 pos, vec3 dir, int ortho, out vec2 pix )
++{
++    pix = vec2( -1.0 );
++    vec3 q = P;   // ortográfica: rayos paralelos, basta proyectar sobre el plano cercano
++    if( ortho == 0 )
++    {
++        vec3  d = P - pos;
++        float dd = dot( d, dir );
++        if( dd <= 1e-6 ) return false;
++        q = pos + d * ( dot( nc - pos, dir ) / dd );
++    }
++    vec3  v = q - nc;
++    float x = dot( v, hr ) / dot( hr, hr );
++    float y = dot( v, hu ) / dot( hu, hu );
++    pix = ( vec2( x, y ) + 1.0 ) * 0.5 * vec2( uSize ) - 0.5;
++    return true;
++}
++
++void main()
++{
++    ivec2 px; uint idx;
++    if( !pixelInfo( px, idx ) ) return;
++    vec3 c = imageLoad( accumImage, px ).rgb / float( uSample + 1 );
++
++    if( uTemporal != 0 )
++    {
++        vec4  cur = imageLoad( outPosDepth, px );   // primer impacto: xyz, t (0 = fondo)
++        bool  hitNow = cur.w > 0.0;
++        vec4  hist = vec4( 0.0 );
++        bool  ok = false;
++
++        if( uHistoryValid != 0 )
++        {
++            if( hitNow )
++            {
++                // vector de movimiento (como el TAA de los juegos): dónde estaba el punto en el
++                // fotograma anterior menos dónde está ahora; con la cámara quieta es 0
++                vec2 pPrev, pCur;
++                bool proj = projectWith( cur.xyz, uPrevCamNC, uPrevCamHalfRight, uPrevCamHalfUp,
++                                         uPrevCamPos, uPrevCamDir, uPrevOrtho, pPrev )
++                            && projectWith( cur.xyz, uCamNC, uCamHalfRight, uCamHalfUp, uCamPos,
++                                            uCamDir, uOrtho, pCur );
++                if( proj )
++                {
++                    // historial interpolado entre los 4 píxeles vecinos (bilineal), descartando
++                    // los que pertenecen a otra superficie: evita que la imagen "nade" al girar
++                    vec2  pp = vec2( px ) + ( pPrev - pCur );
++                    ivec2 b = ivec2( floor( pp ) );
++                    vec2  f = pp - vec2( b );
++                    float tol = 0.002 * cur.w + 1e-4;
++                    float wsum = 0.0;
++                    for( int k = 0; k < 4; ++k )
++                    {
++                        ivec2 o = ivec2( k & 1, k >> 1 );
++                        ivec2 q = b + o;
++                        if( q.x < 0 || q.y < 0 || q.x >= uSize.x || q.y >= uSize.y ) continue;
++                        vec4 hp = imageLoad( histPosIn, q );
++                        if( hp.w <= 0.0 || distance( hp.xyz, cur.xyz ) >= tol ) continue;
++                        float w = ( o.x == 1 ? f.x : 1.0 - f.x ) * ( o.y == 1 ? f.y : 1.0 - f.y );
++                        if( w <= 0.0 ) continue;
++                        hist += w * imageLoad( histColorIn, q );
++                        wsum += w;
++                    }
++                    ok = wsum > 0.01;
++                    if( ok ) hist /= wsum;
++                }
++            }
++            else if( uMoving == 0 )
++            {
++                // fondo con la cámara quieta: mismo píxel
++                vec4 hp = imageLoad( histPosIn, px );
++                ok = hp.w <= 0.0;
++                if( ok ) hist = imageLoad( histColorIn, px );
++            }
++        }
++
++        float n = ok ? min( hist.a, float( uMoving != 0 ? uMoveHistory : uMaxHistory - 1 ) ) : 0.0;
++        vec3  acc = ok ? mix( hist.rgb, c, 1.0 / ( n + 1.0 ) ) : c;
++        imageStore( histColorOut, px, vec4( acc, n + 1.0 ) );
++        imageStore( histPosOut, px, cur );
++        c = acc;
++    }
++
++    vec3 o = uSRGB != 0 ? linearToSRGB( c ) : clamp( c, 0.0, 1.0 );
++    for( int dy = 0; dy < uPreviewScale; ++dy )
++        for( int dx = 0; dx < uPreviewScale; ++dx )
++        {
++            ivec2 q = px + ivec2( dx, dy );
++            if( q.x < uSize.x && q.y < uSize.y ) imageStore( outImage, q, vec4( o, 1.0 ) );
++        }
++}
++#endif
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/scene3d.glsl b/3d-viewer/3d_rendering/raytracing/gpu/shaders/scene3d.glsl
+new file mode 100644
+index 00000000..d45547ee
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/scene3d.glsl
+@@ -0,0 +1,476 @@
++// ---------------------------------------------------------------------------------------------
++// scene3d.glsl — port 1:1 de shapes3D/*.cpp + BVH_PBRT::Intersect/IntersectP
++//
++// Objeto 3D en D[o]:
++//   [0] tipo T3_*   [1] offset del material   [2..4] color difuso   [5..10] bbox min/max
++//   [11] transparencia del modelo   [12..] datos del tipo (ver rt_gpu_scene.cpp)
++// ---------------------------------------------------------------------------------------------
++
++const uint T3_TRIANGLE = 0u;
++const uint T3_LAYER    = 1u;
++const uint T3_CYLINDER = 2u;
++const uint T3_CONE     = 3u;   // TRUNCATED_CONE (en KiCad comparte OBJECT_3D_TYPE::CYLINDER)
++const uint T3_ROUNDSEG = 4u;
++const uint T3_PLANE    = 5u;
++const uint T3_DUMMY    = 6u;
++
++const uint OBJ_DATA = 12u;
++
++uniform float uBevelThickness;     // g_BevelThickness3DU
++uniform float uBevelExtentFactor;  // ADVANCED_CFG::m_3DRT_BevelExtentFactor
++
++struct Ray
++{
++    vec3  o;
++    vec3  d;
++    vec3  invD;
++    bvec3 neg;
++};
++
++Ray makeRay( vec3 o, vec3 d )
++{
++    Ray r;
++    r.o = o;
++    r.d = d;
++    r.invD = 1.0 / d;
++    r.neg = lessThan( d, vec3( 0.0 ) );
++    return r;
++}
++
++vec3 rayAt( Ray r, float t ) { return r.o + r.d * t; }
++
++struct Hit
++{
++    float t;
++    vec3  P;
++    vec3  N;
++    vec2  uv;
++    uint  obj;     // offset del objeto en D[]
++    bool  found;
++};
++
++vec3 objBMin( uint o ) { return F3( o + 5u ); }
++vec3 objBMax( uint o ) { return F3( o + 8u ); }
++
++float nextUp( float v )   { return uintBitsToFloat( floatBitsToUint( v ) + ( v >= 0.0 ? 1u : -1u ) ); }
++float nextDown( float v ) { return uintBitsToFloat( floatBitsToUint( v ) + ( v > 0.0 ? -1u : 1u ) ); }
++
++// BBOX_3D::Intersect( ray, t0, t1 ) (slab de pbrt, t0 recortado a 0)
++bool bboxSlab( vec3 bmin, vec3 bmax, Ray r, out float t0, out float t1 )
++{
++    t0 = 0.0; t1 = 0.0;
++    float tmin  = ( ( r.neg.x ? bmax.x : bmin.x ) - r.o.x ) * r.invD.x;
++    float tmax  = ( ( r.neg.x ? bmin.x : bmax.x ) - r.o.x ) * r.invD.x;
++    float tymin = ( ( r.neg.y ? bmax.y : bmin.y ) - r.o.y ) * r.invD.y;
++    float tymax = ( ( r.neg.y ? bmin.y : bmax.y ) - r.o.y ) * r.invD.y;
++    if( tmin > tymax || tymin > tmax ) return false;
++    tmin = max( tmin, tymin );
++    tmax = min( tmax, tymax );
++    float tzmin = ( ( r.neg.z ? bmax.z : bmin.z ) - r.o.z ) * r.invD.z;
++    float tzmax = ( ( r.neg.z ? bmin.z : bmax.z ) - r.o.z ) * r.invD.z;
++    if( tmin > tzmax || tzmin > tmax ) return false;
++    tmin = max( tmin, tzmin );
++    tmin = max( tmin, 0.0 );
++    tmax = min( tmax, tzmax );
++    t0 = tmin; t1 = tmax;
++    return true;
++}
++
++// BBOX_3D::Intersect( ray, &t ) (ray slopes): equivalente a slab con t = entrada (puede ser < 0)
++bool bboxEntry( vec3 bmin, vec3 bmax, Ray r, out float t )
++{
++    vec3 ta = ( bmin - r.o ) * r.invD;
++    vec3 tb = ( bmax - r.o ) * r.invD;
++    vec3 tn = min( ta, tb ), tf = max( ta, tb );
++    float tNear = max( max( tn.x, tn.y ), tn.z );
++    float tFar  = min( min( tf.x, tf.y ), tf.z );
++    t = tNear;
++    return tNear <= tFar && tFar >= 0.0;
++}
++
++bool bboxInside( vec3 bmin, vec3 bmax, vec3 p )
++{
++    return all( greaterThanEqual( p, bmin ) ) && all( lessThanEqual( p, bmax ) );
++}
++
++// ---------------------------------------------------------------- TRIANGLE
++// datos: A(3) nu nv nd k bnu bnv cnu cnv n(3) normal0(3) normal1(3) normal2(3) rgba0 rgba1 rgba2
++bool triIntersect( uint o, Ray r, float tMax, out float tOut, out vec2 uvOut )
++{
++    tOut = 0.0; uvOut = vec2( 0.0 );
++    uint b = o + OBJ_DATA;
++    vec3 A = F3( b );
++    float nu = F( b + 3u ), nv = F( b + 4u ), nd = F( b + 5u );
++    uint k = D[b + 6u];
++    uint ku = ( k + 1u ) % 3u, kv = ( k + 2u ) % 3u;
++    float lnd = 1.0 / ( r.d[k] + nu * r.d[ku] + nv * r.d[kv] );
++    float t = ( nd - r.o[k] - nu * r.o[ku] - nv * r.o[kv] ) * lnd;
++    if( !( tMax > t && t > 0.0 ) ) return false;
++    float hu = r.o[ku] + t * r.d[ku] - A[ku];
++    float hv = r.o[kv] + t * r.d[kv] - A[kv];
++    float beta = hv * F( b + 7u ) + hu * F( b + 8u );
++    if( beta < 0.0 ) return false;
++    float gamma = hu * F( b + 9u ) + hv * F( b + 10u );
++    if( gamma < 0.0 ) return false;
++    if( beta + gamma > 1.0 ) return false;
++    if( dot( r.d, F3( b + 11u ) ) > 0.0 ) return false;
++    tOut = t;
++    uvOut = vec2( beta, gamma );
++    return true;
++}
++
++vec3 triNormal( uint o, vec2 uv )
++{
++    uint b = o + OBJ_DATA;
++    return normalize( ( 1.0 - uv.x - uv.y ) * F3( b + 14u ) + uv.x * F3( b + 17u )
++                      + uv.y * F3( b + 20u ) );
++}
++
++vec3 rgbaToVec3( uint c )
++{
++    return vec3( float( ( c >> 24 ) & 0xFFu ), float( ( c >> 16 ) & 0xFFu ),
++                 float( ( c >> 8 ) & 0xFFu ) ) / 255.0;
++}
++
++vec3 triDiffuse( uint o, vec2 uv )
++{
++    uint b = o + OBJ_DATA;
++    float w = 1.0 - uv.x - uv.y;
++    return w * rgbaToVec3( D[b + 23u] ) + uv.x * rgbaToVec3( D[b + 24u] )
++           + uv.y * rgbaToVec3( D[b + 25u] );
++}
++
++// ---------------------------------------------------------------- LAYER_ITEM
++// LAYER_ITEM::Intersect (anyHit = false) y LAYER_ITEM::IntersectP (anyHit = true) en una sola
++// función, con UNA llamada a shape2Inside y UNA a shape2Intersect (expansión en línea en GPU).
++bool layerHit( uint o, Ray r, float tMax, bool anyHit, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    vec3 bmin = objBMin( o ), bmax = objBMax( o );
++    float t0, t1;
++    if( !bboxSlab( bmin, bmax, r, t0, t1 ) ) return false;
++    if( anyHit )
++    {
++        if( t0 > tMax || abs( t0 - t1 ) < FLT_EPS ) return false;
++    }
++    else
++    {
++        if( t0 >= tMax || abs( t0 - t1 ) <= FLT_EPS ) return false;
++        if( bboxInside( bmin, bmax, r.o ) ) return false;   // KiCad: rama "startedInside" desactivada
++    }
++
++    uint  s2 = D[o + OBJ_DATA];
++    float tTop = FLT_MAX_F, tBot = FLT_MAX_F;
++    bool  hitTop = false, hitBot = false;
++    if( abs( r.d.z ) > FLT_EPS )
++    {
++        tBot = ( bmin.z - r.o.z ) * r.invD.z;
++        tTop = ( bmax.z - r.o.z ) * r.invD.z;
++        float adj = nextUp( t0 );
++        if( tBot > FLT_EPS ) { hitBot = tBot <= adj; tBot = nextDown( tBot ); }
++        if( tTop > FLT_EPS ) { hitTop = tTop <= adj; tTop = nextDown( tTop ); }
++    }
++
++    // Cara superior / inferior candidata (misma lógica de casos que el original)
++    int face = 0;   // 1 = top, -1 = bottom
++    if( hitTop && hitBot )  face = ( tBot < tTop ) ? -1 : 1;
++    else if( hitTop )       face = ( tTop < tBot ) ? 1 : 0;
++    else if( hitBot )       face = ( tBot < tTop ) ? -1 : 0;
++
++    if( face != 0 )
++    {
++        float tf = face > 0 ? tTop : tBot;
++        if( shape2Inside( s2, r.o.xy + r.d.xy * tf ) )
++        {
++            if( tf < tMax )
++            {
++                tOut = tf;
++                nOut = vec3( 0.0, 0.0, float( face ) );
++                return true;
++            }
++            return false;
++        }
++    }
++
++    if( anyHit ) { t0 = nextDown( t0 ); t1 = nextUp( t1 ); }
++
++    vec3 ps = rayAt( r, t0 ), pe = rayAt( r, t1 );
++    RaySeg2 seg = makeRaySeg2( ps.xy, pe.xy );
++    float ts; vec2 n2;
++    if( !shape2Intersect( s2, seg, ts, n2 ) ) return false;
++
++    vec3  hp = ps + ( pe - ps ) * ts;
++    float t  = length( hp - r.o );
++    if( !( t < tMax ) ) return false;
++    if( anyHit ) { tOut = t; return t > FLT_EPS; }
++
++    tOut = t;
++    float zN = hitTop ? 1.0 : ( hitBot ? -1.0 : 0.0 );
++    if( n2.x == 0.0 && n2.y == 0.0 )
++    {
++        nOut = vec3( 0.0, 0.0, zN );
++    }
++    else
++    {
++        float zBend = 0.0;
++        if( hitTop || hitBot )
++        {
++            float dz = hitTop ? ( bmax.z - hp.z ) : ( hp.z - bmin.z );
++            float bevel = max( uBevelThickness, ( bmax.z - bmin.z ) * uBevelExtentFactor );
++            if( dz > 0.0 && dz < bevel ) zBend = ( bevel - dz ) / bevel;
++        }
++        nOut = mix( vec3( n2, 0.0 ), vec3( 0.0, 0.0, zN ), zBend );
++    }
++    return true;
++}
++
++// ---------------------------------------------------------------- CYLINDER
++// datos: center(2) r2 invR
++bool cylIntersect( uint o, Ray r, float tMax, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    uint b = o + OBJ_DATA;
++    vec2 c = F2( b );
++    float zmin = F( o + 7u ), zmax = F( o + 10u );
++    vec2 oc = r.o.xy - c;
++    float a  = dot( r.d.xy, r.d.xy );
++    float bb = dot( r.d.xy, oc );
++    float cc = dot( oc, oc ) - F( b + 2u );
++    float delta = bb * bb - a * cc;
++    if( delta <= FLT_EPS ) return false;
++    float inva = 1.0 / a, sd = sqrt( delta );
++    float t = ( -bb - sd ) * inva;
++    float z = r.o.z + t * r.d.z;
++    bool hit = false;
++    if( z >= zmin && z <= zmax && t < tMax ) { hit = true; tOut = t; }
++    if( !hit )
++    {
++        float t1 = ( -bb + sd ) * inva;
++        float z1 = r.o.z + t1 * r.d.z;
++        if( z1 > zmin && z1 < zmax && t1 < tMax ) { hit = true; tOut = t1; }
++    }
++    if( hit )
++    {
++        vec2 hp = rayAt( r, tOut ).xy;
++        nOut = vec3( -( hp - c ) * F( b + 3u ), 0.0 );
++    }
++    return hit;
++}
++
++// ---------------------------------------------------------------- TRUNCATED_CONE
++// datos: center(2) rMin slope zMin zMax
++bool coneIntersect( uint o, Ray r, float tMax, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    uint b = o + OBJ_DATA;
++    vec2 c = F2( b );
++    float r0 = F( b + 2u ), k = F( b + 3u ), zMin = F( b + 4u ), zMax = F( b + 5u );
++    vec3 oc = vec3( r.o.xy - c, r.o.z - zMin );
++    float rr = r0 + k * oc.z;
++    float a  = r.d.x * r.d.x + r.d.y * r.d.y - k * k * r.d.z * r.d.z;
++    float bb = oc.x * r.d.x + oc.y * r.d.y - k * rr * r.d.z;
++    float cc = oc.x * oc.x + oc.y * oc.y - rr * rr;
++    float disc = bb * bb - a * cc;
++    if( disc < 0.0 ) return false;
++    float sq = sqrt( disc );
++    for( int i = 0; i < 2; ++i )
++    {
++        float t;
++        if( abs( a ) < 1e-10 )
++        {
++            if( abs( bb ) < 1e-10 || i == 1 ) continue;
++            t = -cc / ( 2.0 * bb );
++        }
++        else
++        {
++            t = ( -bb + ( i == 0 ? -sq : sq ) ) / a;
++        }
++        if( t <= 0.0 || t >= tMax ) continue;
++        float z = r.o.z + t * r.d.z;
++        if( z < zMin || z > zMax ) continue;
++        tOut = t;
++        vec3 hp = rayAt( r, t );
++        float hr = r0 + k * ( z - zMin );
++        if( hr > 1e-6 )
++            nOut = normalize( vec3( -( hp.xy - c ) / hr, k / sqrt( 1.0 + k * k ) ) );
++        else
++            nOut = vec3( 0.0, 0.0, -1.0 );
++        return true;
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------- ROUND_SEGMENT (3D)
++// datos: segStart(2) segEnd(2) centerL(3) centerR(3) dirL(3) dirR(3) r r2 invR seglen2
++bool rsegIntersect( uint o, Ray r, float tMax, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    uint b = o + OBJ_DATA;
++    float zmin = F( o + 7u ), zmax = F( o + 10u );
++    vec2 sS = F2( b ), sE = F2( b + 2u );
++    float rad2 = F( b + 17u ), invR = F( b + 18u ), sl2 = F( b + 19u );
++
++    float zPlane = r.neg.z ? zmax : zmin;
++    float tP = ( zPlane - r.o.z ) * r.invD.z;
++    if( tP >= tMax || tP < FLT_EPS ) return false;
++    vec2 p2 = r.o.xy + r.d.xy * tP;
++    RaySeg2 seg = makeRaySeg2( sS, sE );
++    if( rs2DistToPointSq( seg, p2 ) <= rad2 )
++    {
++        tOut = tP; nOut = vec3( 0.0, 0.0, r.neg.z ? 1.0 : -1.0 );
++        return true;
++    }
++
++    vec3 dR = F3( b + 13u ), dL = F3( b + 10u );
++    vec3 cR = F3( b + 7u ),  cL = F3( b + 4u );
++    float ndr = dot( dR, r.d );
++    vec3  pd = dR, pc = cR;
++    if( !( ndr < 0.0 ) ) { ndr = dot( dL, r.d ); pd = dL; pc = cL; }
++    if( ndr < 0.0 )
++    {
++        float t = dot( pd, pc - r.o ) / ndr;
++        if( t > 0.0 )
++        {
++            vec3 hp = rayAt( r, t );
++            vec3 v  = hp - pc;
++            if( dot( v, v ) <= sl2 && hp.z >= zmin && hp.z <= zmax )
++            {
++                if( t < tMax ) { tOut = t; nOut = vec3( pd.xy, 0.0 ); return true; }
++                return false;
++            }
++        }
++    }
++
++    float a = dot( r.d.xy, r.d.xy );
++    for( int e = 0; e < 2; ++e )
++    {
++        vec2  cc = ( e == 0 ) ? sS : sE;
++        vec2  oc = r.o.xy - cc;
++        float bb = dot( r.d.xy, oc );
++        float c0 = dot( oc, oc ) - rad2;
++        float delta = bb * bb - a * c0;
++        if( delta > FLT_EPS )
++        {
++            float t = ( -bb - sqrt( delta ) ) / a;
++            float z = r.o.z + t * r.d.z;
++            if( z >= zmin && z <= zmax )
++            {
++                if( t < tMax )
++                {
++                    tOut = t;
++                    nOut = vec3( ( rayAt( r, t ).xy - cc ) * invR, 0.0 );
++                    return true;
++                }
++                return false;
++            }
++        }
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------- XY_PLANE
++// datos: center(3) xsize ysize
++bool planeIntersect( uint o, Ray r, float tMax, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    uint b = o + OBJ_DATA;
++    vec3 c = F3( b );
++    float t = ( c.z - r.o.z ) * r.invD.z;
++    if( t < FLT_EPS || t >= tMax ) return false;
++    float u = t * r.d.x + r.o.x - c.x;
++    if( u < -F( b + 3u ) || u > F( b + 3u ) ) return false;
++    float v = t * r.d.y + r.o.y - c.y;
++    if( v < -F( b + 4u ) || v > F( b + 4u ) ) return false;
++    tOut = t;
++    nOut = vec3( 0.0, 0.0, r.neg.z ? 1.0 : -1.0 );
++    return true;
++}
++
++// ---------------------------------------------------------------- DUMMY_BLOCK
++bool dummyIntersect( uint o, Ray r, float tMax, out float tOut, out vec3 nOut )
++{
++    tOut = 0.0; nOut = vec3( 0.0 );
++    float t;
++    if( !bboxEntry( objBMin( o ), objBMax( o ), r, t ) ) return false;
++    if( t < tMax )
++    {
++        tOut = t;
++        nOut = vec3( 0.0, 0.0, r.neg.z ? 1.0 : -1.0 );
++        return true;
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------- despachador
++bool objHit( uint o, Ray r, float tMax, bool anyHit, out float t, out vec3 n, out vec2 uv )
++{
++    t = 0.0; n = vec3( 0.0 ); uv = vec2( 0.0 );
++    switch( D[o] )
++    {
++    case T3_TRIANGLE:
++        if( triIntersect( o, r, tMax, t, uv ) ) { n = triNormal( o, uv ); return true; }
++        return false;
++    case T3_LAYER:    return layerHit( o, r, tMax, anyHit, t, n );
++    case T3_CYLINDER: return cylIntersect( o, r, tMax, t, n );
++    case T3_CONE:     return coneIntersect( o, r, tMax, t, n );
++    case T3_ROUNDSEG: return rsegIntersect( o, r, tMax, t, n );
++    case T3_PLANE:    return planeIntersect( o, r, tMax, t, n );
++    case T3_DUMMY:    return dummyIntersect( o, r, tMax, t, n );
++    }
++    return false;
++}
++
++bool matCastShadows( uint m );
++
++// ---------------------------------------------------------------- BVH (layout de LinearBVHNode)
++// Nodo = 2 × vec4: [min.xyz, offset(int)] [max.xyz, nPrim | axis << 16]
++// Prims[i] = offset del objeto en D[] (mismo orden que BVH_PBRT::m_primitives)
++//
++// BVH_PBRT::Intersect (anyHit = false) e IntersectP (anyHit = true, solo objetos que proyectan
++// sombra). Debe llamarse desde UN solo sitio del shader (ver tracePrimary en shading.glsl).
++bool traverse( Ray r, float tMax, bool anyHit, out Hit h )
++{
++    h.t = tMax; h.P = vec3( 0.0 ); h.N = vec3( 0.0 ); h.uv = vec2( 0.0 ); h.obj = 0u;
++    h.found = false;
++    if( uNumNodes == 0 ) return false;
++
++    int stack[32];   // local; en memoria compartida era más lento en la RTX 3060
++    int sp = 0, cur = 0;
++    for( ;; )
++    {
++        vec4 n0 = nodes[2 * cur], n1 = nodes[2 * cur + 1];
++        float tb;
++        if( bboxEntry( n0.xyz, n1.xyz, r, tb ) && tb < h.t )
++        {
++            uint meta = floatBitsToUint( n1.w );
++            int  nPrim = int( meta & 0xffffu );
++            int  off   = floatBitsToInt( n0.w );
++            if( nPrim > 0 )
++            {
++                for( int i = 0; i < nPrim; ++i )
++                {
++                    uint o = prims[off + i];
++                    if( anyHit && !matCastShadows( D[o + 1u] ) ) continue;
++                    float t; vec3 nn; vec2 uv;
++                    if( objHit( o, r, h.t, anyHit, t, nn, uv ) )
++                    {
++                        h.found = true;
++                        if( anyHit ) return true;
++                        h.t = t; h.N = nn; h.uv = uv; h.obj = o;
++                    }
++                }
++            }
++            else if( sp < 31 )
++            {
++                int axis = int( ( meta >> 16 ) & 0xffu );
++                if( r.neg[axis] ) { stack[sp++] = cur + 1; cur = off; }
++                else              { stack[sp++] = off;     cur = cur + 1; }
++                continue;
++            }
++        }
++        if( sp == 0 ) break;
++        cur = stack[--sp];
++    }
++    if( h.found ) h.P = rayAt( r, h.t );
++    return h.found;
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/shading.glsl b/3d-viewer/3d_rendering/raytracing/gpu/shaders/shading.glsl
+new file mode 100644
+index 00000000..8058b107
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/shading.glsl
+@@ -0,0 +1,227 @@
++// ---------------------------------------------------------------------------------------------
++// shading.glsl — port de material.cpp, PerlinNoise.cpp, light.h y
++//                RENDER_3D_RAYTRACE_BASE::shadeHit (render_3d_raytrace_base.cpp)
++//
++// Material en D[m]:
++//  [0..2] ambient  [3..5] emissive  [6..8] specular  [9] shininess  [10] transparency
++//  [11] reflection [12] absorbance  [13] nReflRays(u) [14] nRefrRays(u) [15] reflRecursion(u)
++//  [16] refrRecursion(u) [17] castShadows(u) [18] generador(u) [19] s1 [20] s2
++// ---------------------------------------------------------------------------------------------
++
++const uint G_NONE = 0u, G_BOARD = 1u, G_COPPER = 2u, G_SOLDERMASK = 3u, G_PLATED = 4u,
++           G_PLASTIC = 5u, G_PLASTIC_SHINE = 6u, G_BRUSHED = 7u, G_SILK = 8u;
++
++const uint MAX_LIGHTS = 12u;
++uniform int   uNumLights;
++uniform int   uLightType[MAX_LIGHTS];   // 0 = direccional, 1 = puntual
++uniform vec3  uLightVec[MAX_LIGHTS];    // dir. hacia la luz (direccional) o posición (puntual)
++uniform vec3  uLightCol[MAX_LIGHTS];
++uniform int   uLightCast[MAX_LIGHTS];
++
++uniform int   uShadows;            // raytrace_shadows
++uniform int   uShadowSamples;      // raytrace_nrsamples_shadows
++uniform float uSpreadShadows;
++uniform int   uReflections;        // raytrace_reflections
++uniform int   uRefractions;        // raytrace_refractions
++uniform float uSpreadReflections;
++uniform float uSpreadRefractions;
++uniform int   uPreview;            // m_isPreview
++uniform float uHitOffset;          // GetNonCopperLayerThickness() * 0.6
++uniform float uRefrOffset;         // GetNonCopperLayerThickness() * 0.25
++uniform uint  uPerlinOff;          // offset de la tabla p[512] en D[]
++
++const float SPECULAR_FACTOR = 1.0;
++
++vec3  matAmbient( uint m )  { return F3( m ); }
++vec3  matEmissive( uint m ) { return F3( m + 3u ); }
++vec3  matSpecular( uint m ) { return F3( m + 6u ); }
++float matShininess( uint m ){ return F( m + 9u ); }
++float matReflection( uint m ){ return F( m + 11u ); }
++float matAbsorbance( uint m ){ return F( m + 12u ); }
++bool  matCastShadows( uint m ) { return D[m + 17u] != 0u; }
++
++// ---------------------------------------------------------------- aleatorios (PCG)
++uint g_rng;
++uint pcg( uint v )
++{
++    uint s = v * 747796405u + 2891336453u;
++    uint w = ( ( s >> ( ( s >> 28u ) + 4u ) ) ^ s ) * 277803737u;
++    return ( w >> 22u ) ^ w;
++}
++// Fast_RandFloat de KiCad devuelve [-1, 1)
++float randSigned() { g_rng = pcg( g_rng ); return float( int( g_rng ) ) * 4.6566129e-10; }
++float rand01() { return randSigned() * 0.5 + 0.5; }
++// UniformRandomHemisphereDirection(): 3 componentes en [-0.5, 0.5)
++vec3 randHemi() { return vec3( randSigned(), randSigned(), randSigned() ) * 0.5; }
++
++// ---------------------------------------------------------------- Perlin (tabla de la CPU)
++int P( int i ) { return int( D[uPerlinOff + uint( i )] ); }
++float fade( float t ) { return t * t * t * ( t * ( t * 6.0 - 15.0 ) + 10.0 ); }
++
++float grad3( int hash, float x, float y, float z )
++{
++    int h = hash & 15;
++    float u = h < 8 ? x : y;
++    float v = h < 4 ? y : ( ( h == 12 || h == 14 ) ? x : z );
++    return ( ( h & 1 ) == 0 ? u : -u ) + ( ( h & 2 ) == 0 ? v : -v );
++}
++
++float grad2( int hash, float x, float y )
++{
++    int h = hash & 15;
++    float u = h < 8 ? x : y;
++    float v = h < 4 ? y : ( ( h == 12 || h == 14 ) ? x : 0.0 );
++    return ( ( h & 1 ) == 0 ? u : -u ) + ( ( h & 2 ) == 0 ? v : -v );
++}
++
++float noise3( float x, float y, float z )
++{
++    int X = int( floor( x ) ) & 255, Y = int( floor( y ) ) & 255, Z = int( floor( z ) ) & 255;
++    x -= floor( x ); y -= floor( y ); z -= floor( z );
++    float u = fade( x ), v = fade( y ), w = fade( z );
++    int A = P( X ) + Y, AA = P( A ) + Z, AB = P( A + 1 ) + Z;
++    int B = P( X + 1 ) + Y, BA = P( B ) + Z, BB = P( B + 1 ) + Z;
++    float res = mix( mix( mix( grad3( P( AA ), x, y, z ), grad3( P( BA ), x - 1.0, y, z ), u ),
++                          mix( grad3( P( AB ), x, y - 1.0, z ), grad3( P( BB ), x - 1.0, y - 1.0, z ), u ), v ),
++                     mix( mix( grad3( P( AA + 1 ), x, y, z - 1.0 ), grad3( P( BA + 1 ), x - 1.0, y, z - 1.0 ), u ),
++                          mix( grad3( P( AB + 1 ), x, y - 1.0, z - 1.0 ),
++                               grad3( P( BB + 1 ), x - 1.0, y - 1.0, z - 1.0 ), u ), v ), w );
++    return ( res + 1.0 ) / 2.0;
++}
++
++float noise2( float x, float y )
++{
++    int X = int( floor( x ) ) & 255, Y = int( floor( y ) ) & 255;
++    x -= floor( x ); y -= floor( y );
++    float u = fade( x ), v = fade( y );
++    int A = P( X ) + Y, AA = P( A ), AB = P( A + 1 );
++    int B = P( X + 1 ) + Y, BA = P( B ), BB = P( B + 1 );
++    float res = mix( mix( grad2( P( AA ), x, y ), grad2( P( BA ), x - 1.0, y ), u ),
++                     mix( grad2( P( AB ), x, y - 1.0 ), grad2( P( BB ), x - 1.0, y - 1.0 ), u ), v );
++    return ( res + 1.0 ) / 2.0;
++}
++
++// ---------------------------------------------------------------- generadores de normales
++vec3 genBoard( float scale, vec3 hit )
++{
++    vec3 hp = hit * scale;
++    float x = sin( sin( hp.x ) * 1.5 ) * 0.06;
++    float y = sin( sin( hp.y ) * 1.5 ) * 0.03;
++    float z = -( x + y ) + sin( hp.z ) * 0.06;
++    float n1 = noise2( hp.x * 1.0, hp.y * 0.7 ) - 0.5;
++    float n2 = noise2( hp.x * 0.7, hp.y * 1.0 ) - 0.5;
++    float n3 = noise2( hp.x * 0.3, hp.z * 1.0 ) - 0.5;
++    return vec3( n1, n2, -n3 ) * 0.3 + vec3( x, y, z );
++}
++
++vec3 genCopper( float scale, float boardScale, vec3 hit, vec3 rayOrigin )
++{
++    vec3 bn = genBoard( boardScale, hit );
++    vec3 hp = hit * scale;
++    float n = ( noise2( hp.x + bn.y + rayOrigin.x * 0.2, hp.y + bn.x ) - 0.5 ) * 2.0;
++    float sp = noise2( n + hp.x / 100.0, hp.y * 100.0 ) - 0.5;
++    float x = sp * 0.14;
++    float y = ( n + n * sp ) * 0.14;
++    return vec3( x, y, -( x + y ) ) + bn * 0.25;
++}
++
++vec3 generateNormalOffset( uint m, vec3 hit, float tHit, vec3 rayOrigin )
++{
++    float s1 = F( m + 19u ), s2 = F( m + 20u );
++    switch( D[m + 18u] )
++    {
++    case G_BOARD:      return genBoard( s1, hit );
++    case G_COPPER:     return genCopper( s1, s2, hit, rayOrigin );
++    case G_SOLDERMASK: return genCopper( s1, s2, hit, rayOrigin ) * 0.05;
++    case G_PLATED:
++    {
++        vec3 hp = hit * s1;
++        return vec3( noise2( hp.x, hp.y ) - 0.5, noise2( hp.y, hp.x ) - 0.5, 0.0 ) * 0.1;
++    }
++    case G_PLASTIC:
++    {
++        vec3 hp = hit * s1;
++        float n1 = noise3( hp.x * 1.0, hp.y * 1.1, hp.z * 1.2 ) - 0.5;
++        float n2 = noise3( hp.x * 1.3, hp.y * 1.0, hp.z * 1.5 ) - 0.5;
++        float n3 = noise3( hp.x * 1.0, hp.y * 1.0, hp.z * 1.8 ) - 0.5;
++        return vec3( n1, n2, n3 ) * ( 1.0 / ( tHit + 0.5 ) );
++    }
++    case G_PLASTIC_SHINE:
++    {
++        vec3 hp = hit * s1;
++        float n1 = noise3( hp.x * 0.01, hp.y * 0.01, hp.z * 0.01 ) - 0.5;
++        float n2 = noise3( hp.x * 1.0, hp.y * 1.0, hp.z * 1.6 ) - 0.5;
++        float n3 = noise3( hp.x * 1.5, hp.y * 1.5, hp.z * 1.0 ) - 0.5;
++        n3 = n3 * n3 * n3;
++        return vec3( n1, n2, n3 ) * vec3( 0.1, 0.2, 1.0 );
++    }
++    case G_BRUSHED:
++    {
++        vec3 hp = hit * s1;
++        float n1 = noise3( hp.x * 1.0, hp.y * 1.1, hp.z * 1.2 ) - 0.5;
++        float n2 = noise3( hp.x * 1.3, hp.y * 1.4, hp.z * 1.5 ) - 0.5;
++        float n3 = noise3( hp.x * 0.1, hp.y * 0.1, hp.z * 1.0 ) - 0.5;
++        return vec3( n1 * 0.15 + n3 * 0.35, n2 * 0.25, n1 * n2 * n3 );
++    }
++    case G_SILK:
++    {
++        vec3 hp = hit * s1;
++        vec3 t = vec3( noise3( hp.x * 2.0, hp.y * 2.0, hp.z ),
++                       noise3( hp.x * 0.6, hp.y * 0.6, hp.z ), 0.0 ) - 0.5;
++        vec3 tt = t * t;
++        t = t * tt * tt * 100.0;
++        t.z = 0.0;
++        return t;
++    }
++    }
++    return vec3( 0.0 );
++}
++
++// MATERIAL::Generate (se llama dentro de cada Intersect en KiCad)
++vec3 applyGenerator( uint m, vec3 n, vec3 hit, float tHit, vec3 rayOrigin )
++{
++    if( D[m + 18u] == G_NONE ) return n;
++    return normalize( n + generateNormalOffset( m, hit, tHit, rayOrigin ) );
++}
++
++vec3 objDiffuse( uint o, vec2 uv )
++{
++    return D[o] == T3_TRIANGLE ? triDiffuse( o, uv ) : F3( o + 2u );
++}
++
++// ---------------------------------------------------------------- luces
++void lightParams( int l, vec3 hp, out vec3 toLight, out vec3 col, out float dist )
++{
++    if( uLightType[l] == 0 )
++    {
++        toLight = uLightVec[l];
++        col = uLightCol[l];
++        dist = FLT_INF;
++    }
++    else
++    {
++        vec3 v = uLightVec[l] - hp;
++        dist = length( v );
++        toLight = v / dist;
++        float att = 1.0 / ( 0.9 + 0.0005 * dist + 0.001 * dist * dist );
++        col = att <= 0.0 ? vec3( 0.0 ) : uLightCol[l] * att;
++    }
++}
++
++// BLINN_PHONG_MATERIAL::Shade() = ambient + shadowAtt * term (con shadowAtt <= eps → ambient).
++// Esta función devuelve 'term'.
++vec3 blinnPhongTerm( uint m, vec3 rayDir, vec3 N, float NdotL, vec3 diffuse, vec3 toLight,
++                     vec3 lightCol )
++{
++    vec3  H = normalize( toLight - rayDir );
++    float NdotH = dot( H, N );
++    float spec = pow( max( NdotH, 0.0 ), matShininess( m ) );
++    return NdotL * lightCol * diffuse + SPECULAR_FACTOR * lightCol * spec * matSpecular( m );
++}
++
++// Completa un Hit devuelto por traverse(): normal procedural (MATERIAL::Generate) incluida.
++void finishHit( Ray r, inout Hit h )
++{
++    uint m = D[h.obj + 1u];
++    h.N = applyGenerator( m, h.N, h.P, h.t, r.o );
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/gpu/shaders/shapes2d.glsl b/3d-viewer/3d_rendering/raytracing/gpu/shaders/shapes2d.glsl
+new file mode 100644
+index 00000000..fefbb8fc
+--- /dev/null
++++ b/3d-viewer/3d_rendering/raytracing/gpu/shaders/shapes2d.glsl
+@@ -0,0 +1,497 @@
++// ---------------------------------------------------------------------------------------------
++// shapes2d.glsl — port 1:1 de 3d-viewer/3d_rendering/raytracing/shapes2D/*.cpp
++// Las formas viven en el SSBO de datos D[] (uint), floats con uintBitsToFloat.
++// Registro: D[o] = tipo (S2_*), luego los campos de cada tipo (ver rt_gpu_scene.cpp).
++// ---------------------------------------------------------------------------------------------
++
++const uint S2_CIRCLE   = 0u;   // center.xy, r, r2
++const uint S2_CSG      = 1u;   // offA, nB, offB[nB]
++const uint S2_POLYGON  = 2u;   // nOpen, nOuters, nHoles, open[nOpen]*8f, contours (n, n*4f)...
++const uint S2_DUMMY    = 3u;   // bbox min.xy max.xy
++const uint S2_POLY4PT  = 4u;   // seg[4]*2f, slope[4]*2f, normal[4]*2f
++const uint S2_RING     = 5u;   // center.xy, rIn, rOut, rIn2, rOut2
++const uint S2_ROUNDSEG = 6u;   // seg.start, seg.end, lS, lEmS, lDir, rS, rEmS, rDir, r, r2
++const uint S2_TRIANGLE = 7u;   // p3.xy, invDen, p2y-p3y, p3x-p2x, p3y-p1y, p1x-p3x
++
++float F( uint i )  { return uintBitsToFloat( D[i] ); }
++vec2  F2( uint i ) { return vec2( F( i ), F( i + 1u ) ); }
++vec3  F3( uint i ) { return vec3( F( i ), F( i + 1u ), F( i + 2u ) ); }
++
++const float FLT_EPS = 1.1920929e-07;
++const float FLT_BIG = 3.4028233e+38;   // NextFloatDown( FLT_MAX )
++
++struct RaySeg2
++{
++    vec2  start;
++    vec2  end;
++    vec2  ems;      // end - start
++    vec2  dir;
++    float len;
++    float dotEms;
++};
++
++RaySeg2 makeRaySeg2( vec2 s, vec2 e )
++{
++    RaySeg2 r;
++    r.start  = s;
++    r.end    = e;
++    r.ems    = e - s;
++    r.len    = length( r.ems );
++    r.dir    = r.len > 0.0 ? r.ems / r.len : vec2( 0.0 );
++    r.dotEms = dot( r.ems, r.ems );
++    return r;
++}
++
++vec2 rs2AtN( RaySeg2 r, float t ) { return r.start + r.ems * t; }
++vec2 rs2At( RaySeg2 r, float t )  { return r.start + r.dir * t; }
++
++bool rs2IntersectSegment( RaySeg2 r, vec2 aStart, vec2 aEms, out float outT )
++{
++    outT = 0.0;
++    float rxs = r.ems.x * aEms.y - r.ems.y * aEms.x;
++    if( abs( rxs ) > FLT_EPS )
++    {
++        float inv = 1.0 / rxs;
++        vec2  pq  = aStart - r.start;
++        float t   = ( pq.x * aEms.y - pq.y * aEms.x ) * inv;
++        if( t < 0.0 || t > 1.0 ) return false;
++        float u = ( pq.x * r.ems.y - pq.y * r.ems.x ) * inv;
++        if( u < 0.0 || u > 1.0 ) return false;
++        outT = t;
++        return true;
++    }
++    return false;
++}
++
++float rs2DistToPointSq( RaySeg2 r, vec2 p0 )
++{
++    vec2  p  = p0 - r.start;
++    float c1 = dot( p, r.ems );
++    if( c1 < FLT_EPS ) return dot( p, p );
++    if( r.dotEms <= c1 ) p = p0 - r.end;
++    else                 p = p0 - ( r.start + r.ems * ( c1 / r.dotEms ) );
++    return dot( p, p );
++}
++
++bool rs2IntersectCircle( RaySeg2 r, vec2 c, float rad, out float t0, out float t1,
++                         out vec2 n0, out vec2 n1 )
++{
++    t0 = 0.0; t1 = 0.0; n0 = vec2( 0.0 ); n1 = vec2( 0.0 );
++    float qx = r.start.x - c.x, qy = r.start.y - c.y;
++    float qd = qx * r.dir.x + qy * r.dir.y;
++    float qq = qx * qx + qy * qy;
++    float disc2 = qd * qd - ( qq - rad * rad );
++    if( disc2 < FLT_EPS ) return false;
++    float disc = sqrt( disc2 );
++    float a = -qd - disc, b = -qd + disc;
++    if( ( a < 0.0 || a > r.len ) && ( b < 0.0 || b > r.len ) ) return false;
++    t0 = a / r.len;
++    t1 = b / r.len;
++    n0 = ( rs2At( r, a ) - c ) / rad;
++    n1 = ( rs2At( r, b ) - c ) / rad;
++    return true;
++}
++
++// ---- FILLED_CIRCLE_2D ----
++bool circleInside( uint o, vec2 p )
++{
++    vec2 v = F2( o + 1u ) - p;
++    return dot( v, v ) <= F( o + 4u );
++}
++
++bool circleIntersect( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    vec2  c  = F2( o + 1u );
++    float qx = r.start.x - c.x, qy = r.start.y - c.y;
++    float qd = qx * r.dir.x + qy * r.dir.y;
++    float qq = qx * qx + qy * qy;
++    float disc2 = qd * qd - ( qq - F( o + 4u ) );
++    if( disc2 < FLT_EPS ) return false;
++    float disc = sqrt( disc2 );
++    float t1 = -qd - disc, t2 = -qd + disc, t;
++    if( t1 > 0.0 && t1 < r.len )      t = t1;
++    else if( t2 > 0.0 && t2 < r.len ) t = t2;
++    else return false;
++    outT = t / r.len;
++    outN = ( rs2At( r, t ) - c ) / F( o + 3u );
++    return true;
++}
++
++// ---- RING_2D ----
++bool ringInside( uint o, vec2 p )
++{
++    vec2  v = F2( o + 1u ) - p;
++    float d = dot( v, v );
++    return d <= F( o + 6u ) && d >= F( o + 5u );
++}
++
++bool ringIntersect( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    vec2  c  = F2( o + 1u );
++    float qx = r.start.x - c.x, qy = r.start.y - c.y;
++    float qd = qx * r.dir.x + qy * r.dir.y;
++    float qq = qx * qx + qy * qy;
++    float d2 = qd * qd - qq;
++    float d2o = d2 + F( o + 6u );
++    if( d2o < FLT_EPS ) return false;
++    float t = -qd - sqrt( d2o );
++    if( t > FLT_EPS && t < r.len )
++    {
++        outN = ( rs2At( r, t ) - c ) / F( o + 4u );
++    }
++    else
++    {
++        float d2i = d2 + F( o + 5u );
++        if( d2i <= FLT_EPS ) return false;
++        float t2 = -qd + sqrt( d2i );
++        if( !( t2 > FLT_EPS && t2 < r.len ) ) return false;
++        t    = t2;
++        outN = ( c - rs2At( r, t2 ) ) / F( o + 3u );
++    }
++    outT = t / r.len;
++    return true;
++}
++
++// ---- TRIANGLE_2D ----  (su Intersect devuelve siempre false en KiCad)
++bool tri2Inside( uint o, vec2 p )
++{
++    vec2  q   = p - F2( o + 1u );
++    float inv = F( o + 3u );
++    float a = ( F( o + 4u ) * q.x + F( o + 5u ) * q.y ) * inv;
++    if( 0.0 > a || a > 1.0 ) return false;
++    float b = ( F( o + 6u ) * q.x + F( o + 7u ) * q.y ) * inv;
++    if( 0.0 > b || b > 1.0 ) return false;
++    float c = 1.0 - a - b;
++    return 0.0 <= c && c <= 1.0;
++}
++
++// ---- POLYGON_4PT_2D ----
++bool poly4Inside( uint o, vec2 p )
++{
++    bool odd = false;
++    uint j = 3u;
++    for( uint i = 0u; i < 4u; j = i++ )
++    {
++        vec2 pi = F2( o + 1u + 2u * i ), pj = F2( o + 1u + 2u * j );
++        if( ( pi.y <= p.y && pj.y >= p.y ) || ( pj.y <= p.y && pi.y >= p.y ) )
++        {
++            if( pi.x <= p.x || pj.x <= p.x )
++                odd = odd != ( pi.x + ( p.y - pi.y ) / ( pj.y - pi.y ) * ( pj.x - pi.x ) < p.x );
++        }
++    }
++    return odd;
++}
++
++bool poly4Intersect( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    bool  hit = false;
++    uint  idx = 0u;
++    float best = 0.0;
++    for( uint i = 0u; i < 4u; i++ )
++    {
++        float t;
++        if( rs2IntersectSegment( r, F2( o + 1u + 2u * i ), F2( o + 9u + 2u * i ), t ) )
++        {
++            if( !hit || t < best ) { hit = true; idx = i; best = t; }
++        }
++    }
++    if( hit ) { outT = best; outN = F2( o + 17u + 2u * idx ); }
++    return hit;
++}
++
++// ---- ROUND_SEGMENT_2D ----
++RaySeg2 roundSegSeg( uint o ) { return makeRaySeg2( F2( o + 1u ), F2( o + 3u ) ); }
++
++bool roundSegInside( uint o, vec2 p )
++{
++    return rs2DistToPointSq( roundSegSeg( o ), p ) <= F( o + 18u );
++}
++
++bool roundSegIntersect( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    bool sIn = roundSegInside( o, r.start );
++    bool eIn = roundSegInside( o, r.end );
++    if( sIn && eIn ) return false;
++
++    RaySeg2 seg = roundSegSeg( o );
++    float   rad = F( o + 17u );
++    bool  hit = false;
++    float tC = FLT_BIG, tF = FLT_BIG;
++    vec2  nC = vec2( 0.0 ), nF = vec2( 0.0 );
++
++    float tl;
++    if( rs2IntersectSegment( r, F2( o + 5u ), F2( o + 7u ), tl ) )
++    {
++        vec2 ld = F2( o + 9u );
++        hit = true; tC = tl; tF = tl; nC = vec2( -ld.y, ld.x ); nF = nC;
++    }
++    float tr;
++    if( rs2IntersectSegment( r, F2( o + 11u ), F2( o + 13u ), tr ) )
++    {
++        vec2 rd = F2( o + 15u );
++        vec2 n  = vec2( -rd.y, rd.x );
++        if( !sIn ) { if( !hit || tr < tC ) { tC = tr; nC = n; } }
++        else       { if( !hit || tr > tF ) { tF = tr; nF = n; } }
++        hit = true;
++    }
++    for( int k = 0; k < 2; ++k )
++    {
++        vec2 cc = ( k == 0 ) ? seg.start : seg.end;
++        float t0, t1; vec2 n0, n1;
++        if( rs2IntersectCircle( r, cc, rad, t0, t1, n0, n1 ) )
++        {
++            if( t0 > 0.0 )
++            {
++                if( !sIn ) { if( !hit || t0 < tC ) { tC = t0; nC = n0; } }
++                else       { if( !hit || t1 > tF ) { tF = t1; nF = n1; } }
++            }
++            else
++            {
++                if( !hit || t1 > tF ) { tF = t1; nF = n1; }
++            }
++            hit = true;
++        }
++    }
++    if( hit )
++    {
++        if( !sIn ) { outT = tC; outN = nC; }
++        else       { outT = tF; outN = -nF; }
++    }
++    return hit;
++}
++
++// ---- POLYGON_2D ----
++// open segment = start.xy, slope.xy, normalStart.xy, normalEnd.xy (8 floats)
++// contorno     = n, luego n × (start.xy, invJYmIY, JXmIX)
++uint polyContoursStart( uint o ) { return o + 4u + D[o + 1u] * 8u; }
++
++bool polyContourInside( uint c, vec2 p )
++{
++    uint n = D[c];
++    bool odd = false;
++    uint j = n - 1u;
++    for( uint i = 0u; i < n; j = i++ )
++    {
++        uint  bi = c + 1u + 4u * i, bj = c + 1u + 4u * j;
++        float iy = F( bi + 1u ), jy = F( bj + 1u );
++        if( ( iy <= p.y && jy >= p.y ) || ( jy <= p.y && iy >= p.y ) )
++        {
++            float ix = F( bi ), jx = F( bj );
++            if( ix <= p.x || jx <= p.x )
++                odd = odd != ( ix + ( p.y - iy ) * F( bi + 2u ) * F( bi + 3u ) < p.x );
++        }
++    }
++    return odd;
++}
++
++bool polyInside( uint o, vec2 p )
++{
++    // Un único bucle sobre todos los contornos (outers y luego holes, en el orden del buffer) para
++    // que polyContourInside() se expanda una sola vez. Resultado = dentro de algún outer y de
++    // ningún hole (igual que POLYGON_2D::IsPointInside, que mira primero los holes).
++    uint nOuters = D[o + 2u], nTotal = nOuters + D[o + 3u];
++    uint c = polyContoursStart( o );
++    bool inOuter = false;
++    for( uint i = 0u; i < nTotal; ++i )
++    {
++        bool isHole = i >= nOuters;
++        if( D[c] >= 3u && ( isHole || !inOuter ) && polyContourInside( c, p ) )
++        {
++            if( isHole ) return false;
++            inOuter = true;
++        }
++        c += 1u + D[c] * 4u;
++    }
++    return inOuter;
++}
++
++bool polyIntersect( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    uint  nOpen = D[o + 1u];
++    int   hitIdx = -1;
++    float hitU = 0.0, tMin = 0.0;
++    for( uint i = 0u; i < nOpen; ++i )
++    {
++        uint b = o + 4u + 8u * i;
++        vec2 s = F2( b + 2u ), q = F2( b );
++        float rxs = r.ems.x * s.y - r.ems.y * s.x;
++        if( abs( rxs ) > FLT_EPS )
++        {
++            float inv = 1.0 / rxs;
++            vec2  pq  = q - r.start;
++            float t   = ( pq.x * s.y - pq.y * s.x ) * inv;
++            if( t < 0.0 || t > 1.0 ) continue;
++            float u = ( pq.x * r.ems.y - pq.y * r.ems.x ) * inv;
++            if( u < 0.0 || u > 1.0 ) continue;
++            if( hitIdx == -1 || t <= tMin ) { tMin = t; hitIdx = int( i ); hitU = u; }
++        }
++    }
++    if( hitIdx >= 0 )
++    {
++        uint b = o + 4u + 8u * uint( hitIdx );
++        outT = tMin;
++        outN = normalize( F2( b + 4u ) * hitU + F2( b + 6u ) * ( 1.0 - hitU ) );
++        return true;
++    }
++    return false;
++}
++
++// ---- DUMMY_BLOCK_2D (bloque completamente dentro de un polígono) ----
++bool dummy2Inside( uint o, vec2 p )
++{
++    vec2 mn = F2( o + 1u ), mx = F2( o + 3u );
++    return p.x >= mn.x && p.x <= mx.x && p.y >= mn.y && p.y <= mx.y;
++}
++
++// ---- despachadores sin CSG (GLSL no admite recursión) ----
++bool shape2InsideBasic( uint o, vec2 p )
++{
++    switch( D[o] )
++    {
++    case S2_CIRCLE:   return circleInside( o, p );
++    case S2_POLYGON:  return polyInside( o, p );
++    case S2_DUMMY:    return dummy2Inside( o, p );
++    case S2_POLY4PT:  return poly4Inside( o, p );
++    case S2_RING:     return ringInside( o, p );
++    case S2_ROUNDSEG: return roundSegInside( o, p );
++    case S2_TRIANGLE: return tri2Inside( o, p );
++    }
++    return false;
++}
++
++bool shape2IntersectBasic( uint o, RaySeg2 r, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    switch( D[o] )
++    {
++    case S2_CIRCLE:   return circleIntersect( o, r, outT, outN );
++    case S2_POLYGON:  return polyIntersect( o, r, outT, outN );
++    case S2_POLY4PT:  return poly4Intersect( o, r, outT, outN );
++    case S2_RING:     return ringIntersect( o, r, outT, outN );
++    case S2_ROUNDSEG: return roundSegIntersect( o, r, outT, outN );
++    }
++    return false;   // TRIANGLE y DUMMY: Intersect() == false en KiCad
++}
++
++// ---- LAYER_ITEM_2D (CSG: A menos la lista B) ----
++// Las GPU expanden todas las funciones en línea: shape2InsideBasic y shape2IntersectBasic deben
++// aparecer una sola vez cada una. Por eso CSG y no-CSG comparten el mismo bucle.
++//
++// Rejilla (rt_gpu_scene.cpp, writeCsgGrid) tras offB[]: g = o+3+nB →
++//   gx, gy, minX, minY, invCellX, invCellY, cellStart[gx*gy+1], items[] (índices en offB)
++// Con gx == 0 se recorre la lista B completa.
++
++// Lista de candidatos B para el punto p: devuelve el nº y deja en listOff el inicio de los
++// índices (o UINT_MAX si hay que recorrer offB directamente).
++uint csgCandidates( uint o, vec2 p, out uint listOff )
++{
++    uint nB = D[o + 2u];
++    uint g  = o + 3u + nB;
++    uint gx = D[g], gy = D[g + 1u];
++    if( gx == 0u ) { listOff = 0xFFFFFFFFu; return nB; }
++    vec2 c  = ( p - F2( g + 2u ) ) * F2( g + 4u );
++    uint cx = uint( clamp( int( floor( c.x ) ), 0, int( gx ) - 1 ) );
++    uint cy = uint( clamp( int( floor( c.y ) ), 0, int( gy ) - 1 ) );
++    uint cs = g + 6u;
++    uint cell = cy * gx + cx;
++    uint a = D[cs + cell], b = D[cs + cell + 1u];
++    listOff = cs + gx * gy + 1u + a;
++    // fuera de la caja del item: ninguna B puede contener p
++    if( c.x < 0.0 || c.y < 0.0 || c.x >= float( gx ) || c.y >= float( gy ) ) return 0u;
++    return b - a;
++}
++
++uint csgB( uint o, uint listOff, uint j )
++{
++    return D[o + 3u + ( listOff == 0xFFFFFFFFu ? j : D[listOff + j] )];
++}
++
++bool shape2Inside( uint o, vec2 p )
++{
++    bool csg = D[o] == S2_CSG;
++    uint listOff = 0xFFFFFFFFu;
++    uint n = csg ? 1u + csgCandidates( o, p, listOff ) : 1u;
++    for( uint i = 0u; i < n; ++i )
++    {
++        uint s = !csg ? o : ( i == 0u ? D[o + 1u] : csgB( o, listOff, i - 1u ) );
++        bool ins = shape2InsideBasic( s, p );
++        if( i == 0u ) { if( !ins ) return false; }
++        else if( ins ) return false;
++    }
++    return true;
++}
++
++// LAYER_ITEM_2D::Intersect para CSG; para el resto equivale a la Intersect de la forma.
++bool shape2Intersect( uint o, RaySeg2 seg, out float outT, out vec2 outN )
++{
++    outT = 0.0; outN = vec2( 0.0 );
++    bool csg  = D[o] == S2_CSG;
++    uint nB   = csg ? D[o + 2u] : 0u;
++    uint offA = csg ? D[o + 1u] : o;
++    if( csg && D[offA] == S2_DUMMY ) return false;
++
++    vec2    pos = seg.start;
++    vec2    nrm = vec2( 0.0 );
++    RaySeg2 cur = seg;
++    bool    crossedPass = false;
++
++    // paso 0 = A; luego hasta 2·nB pasadas, cada una sobre los B candidatos de la celda de pos
++    uint listOff = 0xFFFFFFFFu;
++    uint nCand = 0u;
++    uint k = 0u;
++    uint passes = 0u;
++    uint maxSteps = 1u + 2u * nB * max( nB, 1u );
++    for( uint step = 0u; step < maxSteps; ++step )
++    {
++        bool isA = step == 0u;
++        uint s = offA;
++        if( !isA )
++        {
++            if( k >= nCand )
++            {
++                // nueva pasada
++                if( passes > 0u && !crossedPass ) break;
++                if( passes >= 2u * nB ) break;
++                passes++;
++                crossedPass = false;
++                nCand = csgCandidates( o, pos, listOff );
++                k = 0u;
++                if( nCand == 0u ) break;
++            }
++            s = csgB( o, listOff, k );
++            k++;
++        }
++
++        // no-CSG: KiCad llama directamente a Intersect de la forma, sin mirar si está dentro
++        bool ins  = csg ? shape2InsideBasic( s, isA ? seg.start : pos ) : false;
++        bool need = isA ? !ins : ins;
++        if( !need ) continue;
++
++        float tt; vec2 tn;
++        if( !shape2IntersectBasic( s, cur, tt, tn ) ) return false;
++
++        if( !csg ) { outT = tt; outN = tn; return true; }
++
++        if( isA )
++        {
++            nrm = tn;
++            pos = rs2AtN( seg, tt + 0.003 );
++            cur = makeRaySeg2( pos, seg.end );
++        }
++        else if( tt > FLT_EPS )
++        {
++            crossedPass = true;
++            pos = rs2AtN( cur, min( tt + 0.0001, 1.0 ) );
++            cur = makeRaySeg2( pos, seg.end );
++            nrm = -tn;
++        }
++    }
++    outN = nrm;
++    outT = min( max( length( pos - seg.start ) / seg.len, 0.0 ), 1.0 );
++    return true;
++}
+diff --git a/3d-viewer/3d_rendering/raytracing/light.h b/3d-viewer/3d_rendering/raytracing/light.h
+index a6d4c376..7aeca177 100644
+--- a/3d-viewer/3d_rendering/raytracing/light.h
++++ b/3d-viewer/3d_rendering/raytracing/light.h
+@@ -69,6 +69,7 @@ protected:
+  */
+ class POINT_LIGHT : public LIGHT
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     POINT_LIGHT( const SFVEC3F& aPos, const SFVEC3F& aColor )
+     {
+@@ -114,6 +115,7 @@ private:
+  */
+ class DIRECTIONAL_LIGHT : public LIGHT
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     DIRECTIONAL_LIGHT( const SFVEC3F& aDir, const SFVEC3F& aColor )
+     {
+diff --git a/3d-viewer/3d_rendering/raytracing/material.h b/3d-viewer/3d_rendering/raytracing/material.h
+index cc4a4a40..2e15a6a4 100644
+--- a/3d-viewer/3d_rendering/raytracing/material.h
++++ b/3d-viewer/3d_rendering/raytracing/material.h
+@@ -54,6 +54,7 @@ public:
+ 
+ class BOARD_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     BOARD_NORMAL() : MATERIAL_GENERATOR() { m_scale = 1.0f; }
+     BOARD_NORMAL( float aScale );
+@@ -74,6 +75,7 @@ private:
+  */
+ class COPPER_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     COPPER_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -97,6 +99,7 @@ private:
+ 
+ class PLATED_COPPER_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     PLATED_COPPER_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -124,6 +127,7 @@ private:
+  */
+ class SOLDER_MASK_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     SOLDER_MASK_NORMAL() : MATERIAL_GENERATOR() { m_copper_normal_generator = nullptr; }
+     SOLDER_MASK_NORMAL( const MATERIAL_GENERATOR* aCopperNormalGenerator );
+@@ -144,6 +148,7 @@ private:
+  */
+ class PLASTIC_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     PLASTIC_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -168,6 +173,7 @@ private:
+  */
+ class PLASTIC_SHINE_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     PLASTIC_SHINE_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -193,6 +199,7 @@ private:
+  */
+ class BRUSHED_METAL_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     BRUSHED_METAL_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -214,6 +221,7 @@ private:
+ 
+ class SILK_SCREEN_NORMAL : public MATERIAL_GENERATOR
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     SILK_SCREEN_NORMAL() : MATERIAL_GENERATOR()
+     {
+@@ -238,6 +246,7 @@ private:
+  */
+ class MATERIAL
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     static void SetDefaultRefractionRayCount( unsigned int aCount )
+     {
+diff --git a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_base.h b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_base.h
+index ffc97a81..7771e0af 100644
+--- a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_base.h
++++ b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_base.h
+@@ -54,6 +54,8 @@ typedef enum
+ } RT_RENDER_STATE;
+ 
+ 
++struct RT_GPU_FRAME;
++
+ class RENDER_3D_RAYTRACE_BASE : public RENDER_3D_BASE
+ {
+ public:
+@@ -73,6 +75,9 @@ public:
+     BOARD_ITEM *IntersectBoardItem( const RAY& aRay );
+ 
+ protected:
++    /// Fill the GPU raytracer frame parameters (camera, lights, settings). gpu/rt_gpu_frame.cpp
++    void fillGpuFrame( RT_GPU_FRAME& aFrame, bool aIsMoving );
++
+     virtual void initPbo() = 0;
+     virtual void deletePbo() = 0;
+     void createItemsFromContainer( const BVH_CONTAINER_2D* aContainer2d, PCB_LAYER_ID aLayer_id,
+diff --git a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
+index 11b6a8a9..cba836b3 100644
+--- a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
++++ b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include <core/profile.h>        // To use GetRunningMicroSecs or another profiling utility
+ #include <eda_3d_canvas.h>
++static const wxChar* traceRtGpuGl = wxT( "KI_TRACE_RT_GPU" );
+ 
+ 
+ RENDER_3D_RAYTRACE_GL::RENDER_3D_RAYTRACE_GL( EDA_3D_CANVAS* aCanvas, BOARD_ADAPTER& aAdapter,
+@@ -55,6 +56,174 @@ RENDER_3D_RAYTRACE_GL::RENDER_3D_RAYTRACE_GL( EDA_3D_CANVAS* aCanvas, BOARD_ADAP
+ RENDER_3D_RAYTRACE_GL::~RENDER_3D_RAYTRACE_GL()
+ {
+     deletePbo();
++
++    if( !ORPHANED_GL_OBJECTS::Active() )
++        m_gpu.Release();
++}
++
++
++bool RENDER_3D_RAYTRACE_GL::redrawGpu( bool aIsMoving, bool aInvalidate, bool aCameraChanged,
++                                       REPORTER* aStatusReporter, bool& aHandled )
++{
++    aHandled = false;
++
++    if( m_gpuFailed || !RT_GPU_RENDERER::IsEnabled() )
++        return false;
++
++    if( !m_gpu.HasScene() && aStatusReporter )
++        aStatusReporter->Report( _( "Compiling GPU raytracer shaders (first time only)..." ) );
++
++    if( !m_gpu.Init() )
++    {
++        wxLogTrace( traceRtGpuGl, wxT( "GPU raytracer disabled: %s" ),
++                    wxString::FromUTF8( m_gpu.GetError() ) );
++        m_gpuFailed = true;
++        return false;
++    }
++
++    if( m_gpuSceneDirty || !m_gpu.HasScene() )
++    {
++        if( !m_gpuScene.Build( m_accelerator ) )
++        {
++            wxLogTrace( traceRtGpuGl, wxT( "GPU raytracer: accelerator is not a BVH_PBRT" ) );
++            m_gpuFailed = true;
++            return false;
++        }
++
++        m_gpu.Upload( m_gpuScene );
++        m_gpuSceneDirty = false;
++        aInvalidate = true;
++    }
++
++    if( m_cameraLight )
++        m_cameraLight->SetDirection( -m_camera.GetDir() );
++
++    // ---------------------------------------------------------------- game mode (default)
++    // One frame per redraw at full resolution; the shader reprojects and accumulates the
++    // previous frames, so the image stays complete while the camera moves and keeps refining
++    // (up to 64 frames) when it stops.  Only a scene/settings change drops the history.
++    {
++        RT_GPU_FRAME probe;
++        fillGpuFrame( probe, aIsMoving );
++
++        if( probe.game )
++        {
++            static const int MAX_STILL_FRAMES = 48;
++
++            if( aInvalidate )
++            {
++                m_gpu.ResetHistory();
++                m_gpuStill = 0;
++            }
++
++            if( aIsMoving || aCameraChanged )
++                m_gpuStill = 0;
++
++            if( m_gpuStill >= MAX_STILL_FRAMES && !aIsMoving )
++            {
++                // converged: just show the last image again
++                m_gpu.Blit( 0, 0, m_windowSize.x, m_windowSize.y );
++                aHandled = true;
++                m_renderState = RT_RENDER_STATE_FINISH;
++                return false;
++            }
++
++            // Halton(2,3) sub-pixel jitter: antialiasing comes from the accumulation
++            auto halton = []( int aIndex, int aBase )
++            {
++                float f = 1.0f, r = 0.0f;
++
++                for( int i = aIndex; i > 0; i /= aBase )
++                {
++                    f /= (float) aBase;
++                    r += f * (float) ( i % aBase );
++                }
++
++                return r;
++            };
++
++            m_gpuFrameIndex++;
++            probe.seed = m_gpuFrameIndex;
++            // sub-pixel jitter only with a still camera (antialiasing by accumulation); while
++            // moving it would make the edges shimmer.  0.25 = centre (the shader subtracts it)
++            probe.jitter = aIsMoving ? SFVEC2F( 0.25f )
++                                     : SFVEC2F( halton( m_gpuFrameIndex % 1024 + 1, 2 ),
++                                                halton( m_gpuFrameIndex % 1024 + 1, 3 ) );
++
++            if( !m_gpu.RenderSample( probe, 0 ) )
++            {
++                m_gpuFailed = true;
++                return false;
++            }
++
++            m_gpuStill = aIsMoving ? 0 : m_gpuStill + 1;
++            m_gpu.Blit( 0, 0, m_windowSize.x, m_windowSize.y );
++
++            if( aStatusReporter )
++            {
++                if( aIsMoving )
++                    aStatusReporter->Report( wxString::Format( _( "GPU: %.0f ms/frame" ),
++                                                               m_gpu.LastRenderMs() ) );
++                else if( m_gpuStill < MAX_STILL_FRAMES )
++                    aStatusReporter->Report( wxString::Format( _( "Refining (GPU): %d/%d" ),
++                                                               m_gpuStill, MAX_STILL_FRAMES ) );
++                else
++                    aStatusReporter->Report( wxString::Format( _( "GPU: %.0f ms/frame (done)" ),
++                                                               m_gpu.LastRenderMs() ) );
++            }
++
++            aHandled = true;
++            m_renderState = RT_RENDER_STATE_FINISH;
++            return aIsMoving || m_gpuStill < MAX_STILL_FRAMES;
++        }
++    }
++
++    // ---------------------------------------------------------------- classic mode
++    // (KICAD_RT_GPU_CLASSIC=1): 5 progressive samples, cheap interactive frames while moving
++    if( aInvalidate || aCameraChanged || aIsMoving || ( m_gpuFrame.interactive && !aIsMoving ) )
++        m_gpuSample = m_gpuSamples = 0;
++
++    if( m_gpuSamples == 0 )
++    {
++        uint32_t seed = m_gpuFrame.seed;
++        fillGpuFrame( m_gpuFrame, aIsMoving );
++        m_gpuFrame.seed = seed + 1;
++        m_gpuSamples = RT_GPU_RENDERER::SampleCount( m_gpuFrame );
++        m_gpuMs = 0.0;
++    }
++
++    if( m_gpuSample < m_gpuSamples )
++    {
++        // One antialiasing sample per call: the image refines progressively and the UI keeps
++        // responding between samples (like the CPU path does between blocks)
++        if( !m_gpu.RenderSample( m_gpuFrame, m_gpuSample ) )
++        {
++            m_gpuFailed = true;
++            return false;
++        }
++
++        m_gpuSample++;
++        m_gpuMs += m_gpu.LastRenderMs();
++
++        if( aStatusReporter && !aIsMoving )
++        {
++            if( m_gpuSample < m_gpuSamples )
++                aStatusReporter->Report( wxString::Format( _( "Rendering (GPU): %d/%d" ),
++                                                           m_gpuSample, m_gpuSamples ) );
++            else
++                aStatusReporter->Report( wxString::Format( _( "Rendering time %.0f ms (GPU)" ),
++                                                           m_gpuMs ) );
++        }
++    }
++
++    // No glClear: the blit covers the whole window (clearing first caused a black flash)
++    m_gpu.Blit( 0, 0, m_windowSize.x, m_windowSize.y );
++
++    aHandled = true;
++    m_renderState = RT_RENDER_STATE_FINISH;
++
++    // More samples to go, or an interactive frame that must be followed by a full-quality one
++    return aIsMoving || m_gpuSample < m_gpuSamples;
+ }
+ 
+ 
+@@ -102,7 +271,12 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+         initializeBlockPositions();
+     }
+ 
+-    std::unique_ptr<BUSY_INDICATOR> busy = CreateBusyIndicator();
++    // The GPU path redraws continuously (temporal refinement): only show the busy cursor while
++    // the board is being (re)loaded, otherwise the mouse would flicker to "busy" all the time
++    std::unique_ptr<BUSY_INDICATOR> busy;
++
++    if( m_reloadRequested || !RT_GPU_RENDERER::IsEnabled() || m_gpuFailed )
++        busy = CreateBusyIndicator();
+ 
+     // Reload board if it was requested
+     if( m_reloadRequested )
+@@ -113,6 +287,7 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+         //aIsMoving = true;
+         requestRedraw = true;
+         Reload( aStatusReporter, aWarningReporter, false );
++        m_gpuSceneDirty = true;
+     }
+ 
+ 
+@@ -145,6 +320,17 @@ bool RENDER_3D_RAYTRACE_GL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+ 
+     const bool was_camera_changed = m_camera.ParametersChanged();
+ 
++    // GPU raytracer (compute shader).  Falls through to the CPU path when it is disabled or
++    // not available on this OpenGL context.
++    {
++        bool handled = false;
++        bool again = redrawGpu( aIsMoving, requestRedraw, was_camera_changed, aStatusReporter,
++                                handled );
++
++        if( handled )
++            return requestRedraw || again;
++    }
++
+     if( requestRedraw || aIsMoving || was_camera_changed )
+         m_renderState = RT_RENDER_STATE_MAX; // Set to an invalid state,
+                                              // so it will restart again latter
+diff --git a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.h b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.h
+index b7c35723..1a1f9eb7 100644
+--- a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.h
++++ b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_gl.h
+@@ -26,10 +26,12 @@
+ #ifndef RENDER_3D_RAYTRACE_GL_H
+ #define RENDER_3D_RAYTRACE_GL_H
+ 
+-#include "render_3d_raytrace_base.h"
+-
+ #include <kicad_gl/kiglad.h>
+ 
++#include "render_3d_raytrace_base.h"
++#include "gpu/rt_gpu_renderer.h"
++#include "gpu/rt_gpu_scene.h"
++
+ class EDA_3D_CANVAS;
+ class BOARD_ADAPTER;
+ class REPORTER;
+@@ -54,6 +56,29 @@ protected:
+     bool   m_useArbPbo;
+     GLuint m_pboId;
+     GLuint m_pboDataSize;
++
++private:
++    /**
++     * GPU (compute shader) path of Redraw().  Uses the same scene, BVH, materials and lights
++     * that Reload() builds for the CPU raytracer.
++     *
++     * @param aHandled set to false when the GPU path cannot be used (the caller falls back to
++     *                 the CPU raytracer).
++     * @return true if another redraw is required.
++     */
++    bool redrawGpu( bool aIsMoving, bool aInvalidate, bool aCameraChanged, REPORTER* aStatusReporter,
++                    bool& aHandled );
++
++    RT_GPU_SCENE    m_gpuScene;
++    RT_GPU_RENDERER m_gpu;
++    bool            m_gpuSceneDirty = true;   ///< Reload() happened since the last upload
++    RT_GPU_FRAME    m_gpuFrame;               ///< parameters of the frame being refined
++    int             m_gpuSample = 0;          ///< next antialiasing sample to render
++    int             m_gpuSamples = 0;         ///< samples of the current frame (0 = restart)
++    double          m_gpuMs = 0.0;            ///< accumulated GPU time of the current frame
++    int             m_gpuStill = 0;           ///< game mode: frames accumulated with a still camera
++    uint32_t        m_gpuFrameIndex = 0;      ///< game mode: frame counter (seed and jitter)
++    bool            m_gpuFailed = false;      ///< stop trying (fall back to the CPU for good)
+ };
+ 
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_ram.cpp b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_ram.cpp
+index 8a45a9bc..5feee463 100644
+--- a/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_ram.cpp
++++ b/3d-viewer/3d_rendering/raytracing/render_3d_raytrace_ram.cpp
+@@ -24,6 +24,10 @@
+  */
+ 
+ #include "render_3d_raytrace_ram.h"
++#include "gpu/rt_gpu_frame.h"
++#include "gpu/rt_gpu_scene.h"
++
++#include <cstdlib>
+ #include <wx/log.h>
+ 
+ 
+@@ -142,6 +146,22 @@ bool RENDER_3D_RAYTRACE_RAM::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
+ 
+                 if( m_renderState != RT_RENDER_STATE_FINISH )
+                     requestRedraw = true;
++
++                // Test hook for the GPU raytracer: dump the GPU scene + the CPU reference
++                const char* dumpDir = std::getenv( "KICAD_RT_GPU_DUMP" );
++
++                if( dumpDir && *dumpDir && m_renderState == RT_RENDER_STATE_FINISH )
++                {
++                    RT_GPU_SCENE scene;
++                    RT_GPU_FRAME frame;
++
++                    if( scene.Build( m_accelerator ) )
++                    {
++                        fillGpuFrame( frame, false );
++                        scene.Dump( dumpDir, frame, m_outputBuffer, m_realBufferSize.x,
++                                    m_realBufferSize.y, m_xoffset, m_yoffset );
++                    }
++                }
+             }
+         }
+     }
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/4pt_polygon_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/4pt_polygon_2d.h
+index d1f7913d..eff33214 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/4pt_polygon_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/4pt_polygon_2d.h
+@@ -40,6 +40,7 @@
+  */
+ class POLYGON_4PT_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     POLYGON_4PT_2D( const SFVEC2F& v1, const SFVEC2F& v2, const SFVEC2F& v3, const SFVEC2F& v4,
+                     const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/filled_circle_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/filled_circle_2d.h
+index 46cece45..f0e07493 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/filled_circle_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/filled_circle_2d.h
+@@ -33,6 +33,7 @@
+ 
+ class FILLED_CIRCLE_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     FILLED_CIRCLE_2D( const SFVEC2F& aCenter, float aRadius, const BOARD_ITEM& aBoardItem );
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/layer_item_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/layer_item_2d.h
+index 567eea78..1a3e0291 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/layer_item_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/layer_item_2d.h
+@@ -73,6 +73,7 @@ struct RAYSEG2D;
+  */
+ class LAYER_ITEM_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     LAYER_ITEM_2D( const OBJECT_2D* aObjectA, std::vector<const OBJECT_2D*>* aObjectB,
+                    const OBJECT_2D* aObjectC, const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/polygon_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/polygon_2d.h
+index b822bc45..53162973 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/polygon_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/polygon_2d.h
+@@ -92,6 +92,7 @@ struct OUTERS_AND_HOLES
+  */
+ class POLYGON_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     POLYGON_2D( const SEGMENTS_WIDTH_NORMALS& aOpenSegmentList,
+                 const OUTERS_AND_HOLES& aOuterAndHoles, const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/ring_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/ring_2d.h
+index bda65fef..a806bdd0 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/ring_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/ring_2d.h
+@@ -33,6 +33,7 @@
+ 
+ class RING_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     RING_2D( const SFVEC2F& aCenter, float aInnerRadius, float aOuterRadius,
+              const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/round_segment_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/round_segment_2d.h
+index d53b8a40..34029558 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/round_segment_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/round_segment_2d.h
+@@ -38,6 +38,7 @@ class BOARD_ITEM;
+ 
+ class ROUND_SEGMENT_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     ROUND_SEGMENT_2D( const SFVEC2F& aStart, const SFVEC2F& aEnd, float aWidth,
+                       const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes2D/triangle_2d.h b/3d-viewer/3d_rendering/raytracing/shapes2D/triangle_2d.h
+index 0722d38f..c8bec9b3 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes2D/triangle_2d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes2D/triangle_2d.h
+@@ -36,6 +36,7 @@
+ 
+ class TRIANGLE_2D : public OBJECT_2D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     TRIANGLE_2D( const SFVEC2F& aV1, const SFVEC2F& aV2, const SFVEC2F& aV3,
+                  const BOARD_ITEM& aBoardItem );
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/cylinder_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/cylinder_3d.h
+index 9089bcd0..44b88c0a 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/cylinder_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/cylinder_3d.h
+@@ -36,6 +36,7 @@
+  */
+ class CYLINDER : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     /**
+      * @param aCenterPoint = position of the vertical cylinder axis in the XY plane
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/dummy_block_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/dummy_block_3d.h
+index bc49b870..9672cb24 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/dummy_block_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/dummy_block_3d.h
+@@ -37,6 +37,7 @@
+  */
+ class DUMMY_BLOCK : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     explicit DUMMY_BLOCK( const BBOX_3D& aBBox );
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/frustum_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/frustum_3d.h
+index 56ebcff9..3fe56898 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/frustum_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/frustum_3d.h
+@@ -37,6 +37,7 @@
+  */
+ class TRUNCATED_CONE : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     /**
+      * @param aCenterPoint = position of the vertical cone axis in the XY plane
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/layer_item_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/layer_item_3d.h
+index ee868c5d..5df4d417 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/layer_item_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/layer_item_3d.h
+@@ -31,6 +31,7 @@
+ 
+ class LAYER_ITEM : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     LAYER_ITEM( const OBJECT_2D* aObject2D, float aZMin, float aZMax );
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/plane_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/plane_3d.h
+index 551a50f1..af12dc94 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/plane_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/plane_3d.h
+@@ -36,6 +36,7 @@
+  */
+ class XY_PLANE : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     explicit XY_PLANE( const BBOX_3D& aBBox );
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/round_segment_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/round_segment_3d.h
+index 501e5d7b..3249fe45 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/round_segment_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/round_segment_3d.h
+@@ -35,6 +35,7 @@ class ROUND_SEGMENT_2D;
+ 
+ class ROUND_SEGMENT : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     ROUND_SEGMENT( const ROUND_SEGMENT_2D& aSeg2D, float aZmin, float aZmax );
+ 
+diff --git a/3d-viewer/3d_rendering/raytracing/shapes3D/triangle_3d.h b/3d-viewer/3d_rendering/raytracing/shapes3D/triangle_3d.h
+index f628b28e..6812760f 100644
+--- a/3d-viewer/3d_rendering/raytracing/shapes3D/triangle_3d.h
++++ b/3d-viewer/3d_rendering/raytracing/shapes3D/triangle_3d.h
+@@ -41,6 +41,7 @@
+  */
+ class TRIANGLE : public OBJECT_3D
+ {
++    friend class RT_GPU_SCENE; // GPU raytracer exporter (gpu/rt_gpu_scene.cpp)
+ public:
+     TRIANGLE( const SFVEC3F& aV1, const SFVEC3F& aV2, const SFVEC3F& aV3 );
+ 
+diff --git a/3d-viewer/CMakeLists.txt b/3d-viewer/CMakeLists.txt
+index 25324fce..a9829900 100644
+--- a/3d-viewer/CMakeLists.txt
++++ b/3d-viewer/CMakeLists.txt
+@@ -73,6 +73,9 @@ set(3D-VIEWER_SRCS
+     ${DIR_RAY_3D}/plane_3d.cpp
+     ${DIR_RAY_3D}/round_segment_3d.cpp
+     ${DIR_RAY_3D}/triangle_3d.cpp
++    ${DIR_RAY}/gpu/rt_gpu_frame.cpp
++    ${DIR_RAY}/gpu/rt_gpu_scene.cpp
++    ${DIR_RAY}/gpu/rt_gpu_renderer.cpp
+     3d_rendering/buffers_debug.cpp
+     3d_rendering/render_3d_base.cpp
+     3d_rendering/color_rgba.cpp
+@@ -108,7 +111,23 @@ set(3D-VIEWER_SRCS
+     dialogs/panel_3D_raytracing_options_base.cpp
+     )
+ 
++# GPU raytracer: embed the compute shader (gpu/shaders/*.glsl) into a generated header
++set( RT_GPU_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/${DIR_RAY}/gpu/shaders )
++set( RT_GPU_SHADER_HEADER ${CMAKE_CURRENT_BINARY_DIR}/rt_gpu_shader.h )
++add_custom_command(
++    OUTPUT ${RT_GPU_SHADER_HEADER}
++    COMMAND ${CMAKE_COMMAND} -DSHADER_DIR=${RT_GPU_SHADER_DIR} -DOUT_HEADER=${RT_GPU_SHADER_HEADER}
++            -P ${RT_GPU_SHADER_DIR}/embed_shader.cmake
++    DEPENDS ${RT_GPU_SHADER_DIR}/common.glsl ${RT_GPU_SHADER_DIR}/shapes2d.glsl
++            ${RT_GPU_SHADER_DIR}/scene3d.glsl ${RT_GPU_SHADER_DIR}/shading.glsl
++            ${RT_GPU_SHADER_DIR}/kernels.glsl
++            ${RT_GPU_SHADER_DIR}/embed_shader.cmake
++    COMMENT "Embedding GPU raytracer compute shader"
++    )
++list( APPEND 3D-VIEWER_SRCS ${RT_GPU_SHADER_HEADER} )
++
+ add_library(3d-viewer STATIC ${3D-VIEWER_SRCS})
++target_include_directories( 3d-viewer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} )
+ add_dependencies( 3d-viewer pcbcommon )
+ 
+ if( KICAD_USE_PCH )

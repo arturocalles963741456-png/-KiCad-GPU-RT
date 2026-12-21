@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+dumps/
+*.rgba
+*.bin
+build*/
