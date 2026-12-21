@@ -899,10 +899,10 @@ index 00000000..b893779d
 +#endif // RT_GPU_RENDERER_H
 diff --git a/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp
 new file mode 100644
-index 00000000..ca8ba3d1
+index 00000000..da8a5293
 --- /dev/null
 +++ b/3d-viewer/3d_rendering/raytracing/gpu/rt_gpu_scene.cpp
-@@ -0,0 +1,744 @@
+@@ -0,0 +1,777 @@
 +/*
 + * This program source code file is part of KiCad, a free EDA CAD application.
 + *
@@ -1216,24 +1216,57 @@ index 00000000..ca8ba3d1
 +    {
 +        const LAYER_ITEM_2D* csg = static_cast<const LAYER_ITEM_2D*>( aShape );
 +
-+        if( !aAllowCsg )   // never seen in practice: KiCad does not nest CSG items
++        if( !aAllowCsg )   // only reachable through a nested B item (handled below)
 +        {
 +            ++m_unsupported;
 +            m_unsupportedTypes["2D:nested CSG"]++;
 +            return addShape2D( csg->m_objectA, false );
 +        }
 +
-+        const uint32_t offA = addShape2D( csg->m_objectA, false );
++        // KiCad nests CSG items: (A - B1) - B2.  Inside() of the nested item is
++        // "in A and not in any B1", so the whole thing flattens to A - (B1 + B2), which is the
++        // same shape (and the same boundary for Intersect()).  Without this the holes of the
++        // inner item were lost (drill holes rendered filled).
++        auto appendB = [&]( const LAYER_ITEM_2D* aCsg, std::vector<const OBJECT_2D*>& aList )
++        {
++            if( aCsg->m_objectB != CSGITEM_EMPTY && aCsg->m_objectB != (void*) CSGITEM_FULL )
++            {
++                for( const OBJECT_2D* b : *aCsg->m_objectB )
++                    aList.push_back( b );
++            }
++        };
++
++        std::vector<const OBJECT_2D*> listB;
++        appendB( csg, listB );
++
++        const OBJECT_2D* objA = csg->m_objectA;
++
++        while( objA && objA->GetObjectType() == OBJECT_2D_TYPE::CSG )
++        {
++            const LAYER_ITEM_2D* inner = static_cast<const LAYER_ITEM_2D*>( objA );
++            appendB( inner, listB );
++            objA = inner->m_objectA;
++        }
++
++        const uint32_t offA = addShape2D( objA, false );
 +        std::vector<uint32_t> offB;
 +        std::vector<const OBJECT_2D*> objB;
 +
-+        if( csg->m_objectB != CSGITEM_EMPTY && csg->m_objectB != (void*) CSGITEM_FULL )
++        for( const OBJECT_2D* b : listB )
 +        {
-+            for( const OBJECT_2D* b : *csg->m_objectB )
++            // A subtracted CSG (C - D) cannot be expressed as a list of holes: approximate it
++            // with C (slightly larger hole) and count it for the diagnostics
++            while( b && b->GetObjectType() == OBJECT_2D_TYPE::CSG )
 +            {
-+                offB.push_back( addShape2D( b, false ) );
-+                objB.push_back( b );
++                m_unsupportedTypes["2D:CSG inside a B list (approximated)"]++;
++                b = static_cast<const LAYER_ITEM_2D*>( b )->m_objectA;
 +            }
++
++            if( !b )
++                continue;
++
++            offB.push_back( addShape2D( b, false ) );
++            objB.push_back( b );
 +        }
 +
 +        const uint32_t off = (uint32_t) m_data.size();
